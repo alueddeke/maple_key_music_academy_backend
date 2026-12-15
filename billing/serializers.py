@@ -455,15 +455,16 @@ class BatchLessonItemSerializer(serializers.ModelSerializer):
             'scheduled_date', 'start_time', 'duration', 'schedule_duration',
             'original_scheduled_date', 'original_start_time',
             'lesson_type', 'teacher_rate', 'student_rate',
-            'status', 'cancellation_reason',
+            'status', 'cancellation_reason', 'billing_excluded',
             'teacher_notes', 'admin_notes', 'is_one_off',
             'teacher_payment', 'student_charge',
             'created_at'
         ]
         # MAP-263: original_* are written only by the teacher lesson PUT on a
         # move (views/teacher.py batch_lesson_item), never from a request body.
+        # MAP-400: billing_excluded is written only by services/lesson_rows.py.
         read_only_fields = [
-            'schedule_duration', 'original_scheduled_date', 'original_start_time',
+            'billing_excluded', 'schedule_duration', 'original_scheduled_date', 'original_start_time',
             'teacher_payment', 'student_charge', 'created_at',
         ]
         # MAP-179: rates are never negative (management paths keep the field list).
