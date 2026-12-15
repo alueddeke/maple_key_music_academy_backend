@@ -50,6 +50,8 @@ from ..services.invoice_sending import (
 logger = logging.getLogger(__name__)
 User = get_user_model()
 
+STUDENT_BILLING_OFF_ERROR = 'Student Billing is off for this student.'
+
 
 
 # ---------------------------------------------------------------------------
@@ -196,9 +198,11 @@ def management_pre_billing_generate(request):
     """
     POST /api/billing/management/pre-billing/generate/
 
-    Incrementally generate draft PreBillingInvoice rows for all active students
-    in request.user.school that have a primary BillableContact AND do not already
-    have a PreBillingInvoice for the current period (any status).
+    Incrementally generate draft PreBillingInvoice rows for the billable students
+    of request.user.school who are on Student Billing (MAP-399), have a primary
+    BillableContact AND do not already have a sent/adjusted PreBillingInvoice for
+    the period. A student with Student Billing off gets no draft and no refresh
+    of an existing one; they are counted in ``skipped_not_enabled``.
 
     Idempotent and safe to call multiple times — supports wave-based batch
     approval where teachers submit at different times during the month.
@@ -218,6 +222,7 @@ def management_pre_billing_generate(request):
     skipped_existing = 0
     skipped_no_contact = 0
     skipped_no_schedule = 0  # D-09: students with zero projected/actual lessons
+    skipped_not_enabled = 0  # MAP-399: Student Billing off (hand-billed)
 
     # Map existing invoices for this period so drafts can be refreshed in place (D-10)
     # while sent/adjusted invoices are left untouched.
@@ -232,6 +237,11 @@ def management_pre_billing_generate(request):
     active_students = User.objects.billable_students(school)
 
     for student in active_students:
+        # MAP-399: hand-billed students are never drafted or refreshed.
+        if not student.student_billing_enabled:
+            skipped_not_enabled += 1
+            continue
+
         existing = existing_by_student.get(student.id)
 
         # D-10: sent/adjusted invoices are frozen — never touched on re-run.
@@ -351,6 +361,7 @@ def management_pre_billing_generate(request):
             'skipped_existing': skipped_existing,
             'skipped_no_contact': skipped_no_contact,
             'skipped_no_schedule': skipped_no_schedule,
+            'skipped_not_enabled': skipped_not_enabled,
             'period_start': str(period_start),
             'period_end': str(period_end),
         }
@@ -436,6 +447,13 @@ def management_pre_billing_send(request, invoice_id):
         return Response(
             {'error': 'Invoice not found'},
             status=status.HTTP_404_NOT_FOUND,
+        )
+
+    # MAP-399: a hand-billed student's draft is never sent.
+    if not invoice.student.student_billing_enabled:
+        return Response(
+            {'error': STUDENT_BILLING_OFF_ERROR},
+            status=status.HTTP_400_BAD_REQUEST,
         )
 
     sendable = invoice.status == 'draft' or (

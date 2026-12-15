@@ -65,8 +65,9 @@ def management_pre_billing_send_all(request):
     """
     POST /api/billing/management/pre-billing/send-all/  body: {month, year}
 
-    Snapshot the period's draft invoices into a send run and return 202 with
-    the run — no Helcim or email calls happen here. 409 when a run for the
+    Snapshot the period's draft invoices of students on Student Billing
+    (MAP-399 — a hand-billed student's draft is never in a run) into a send
+    run and return 202 with the run — no Helcim or email calls happen here. 409 when a run for the
     period is already live (response carries its id so the UI can attach).
     """
     period_start = _parse_period_start(request.data)
@@ -89,7 +90,10 @@ def management_pre_billing_send_all(request):
 
     draft_ids = list(
         PreBillingInvoice.objects
-        .filter(school=school, status='draft', period_start=period_start)
+        .filter(
+            school=school, status='draft', period_start=period_start,
+            student__student_billing_enabled=True,
+        )
         .order_by('id')
         .values_list('id', flat=True)
     )
