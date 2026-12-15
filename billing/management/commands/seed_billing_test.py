@@ -165,13 +165,16 @@ def _get_or_create_students(school, teacher):
                 'school': school,
                 'is_active': True,
                 'is_approved': True,
+                # MAP-399: seeded students are on Student Billing.
+                'student_billing_enabled': True,
                 'phone_number': f'416{700+i:07d}',
                 'password': make_password(PASSWORD),
             }
         )
         if not created:
             student.school = school
-            student.save(update_fields=['school'])
+            student.student_billing_enabled = True
+            student.save(update_fields=['school', 'student_billing_enabled'])
 
         # Ensure teacher assignment
         student.assigned_teachers.add(teacher)

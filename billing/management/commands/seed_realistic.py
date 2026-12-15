@@ -409,6 +409,8 @@ def _create_students(school, teachers, addr_offset):
                     'school': school,
                     'is_active': True,
                     'is_approved': True,
+                    # MAP-399: seeded students are on Student Billing.
+                    'student_billing_enabled': True,
                     'phone_number': s_data['phone'],
                     'password': make_password(PASSWORD),
                 },

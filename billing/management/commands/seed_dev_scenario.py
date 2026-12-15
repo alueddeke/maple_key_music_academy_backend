@@ -329,6 +329,7 @@ class Command(BaseCommand):
             school=school,
             is_active=True,
             is_approved=True,
+            student_billing_enabled=True,  # MAP-399: on Student Billing
             phone_number=_random_phone(),
             password=make_password(password),
         )
