@@ -44,6 +44,7 @@ def student_with_contact(school, django_user_model):
         user_type='student',
         school=school,
         is_approved=True,
+        student_billing_enabled=True,
     )
     return student, None
 
@@ -101,7 +102,7 @@ class TestEnqueue:
         from django.contrib.auth import get_user_model
         late_student = get_user_model().objects.create_user(
             email='late.draft@sendrun.test', password='pass',
-            user_type='student', school=school, is_approved=True,
+            user_type='student', school=school, is_approved=True, student_billing_enabled=True,
         )
         late = _draft(late_student, school)
 

@@ -63,6 +63,7 @@ def student_with_contact(school, teacher_user, db):
         last_name="Student",
         school=school,
         is_approved=True,
+        student_billing_enabled=True,
     )
     contact = BillableContact.objects.create(
         student=student,
@@ -180,6 +181,7 @@ def test_generate_drafts(management_client, school, teacher_user, student_with_c
         last_name="Contact",
         school=school,
         is_approved=True,
+        student_billing_enabled=True,
     )
 
     url = reverse('management_pre_billing_generate')
@@ -1429,7 +1431,7 @@ def test_generate_drafts_skips_non_active_status(management_client, school, teac
     for value in statuses:
         student = User.objects.create_user(
             email=f"status_{value}@prebilling.test", password="pass", user_type="student",
-            first_name="Status", last_name=value, school=school, is_approved=True,
+            first_name="Status", last_name=value, school=school, is_approved=True, student_billing_enabled=True,
         )
         student.status = value
         student.save(update_fields=['status'])

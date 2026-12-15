@@ -56,6 +56,7 @@ def _student_with_contact(school, tag='send'):
         last_name='Hardening',
         school=school,
         is_approved=True,
+        student_billing_enabled=True,
     )
     BillableContact.objects.create(
         student=student,
