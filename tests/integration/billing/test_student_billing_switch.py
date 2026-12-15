@@ -299,6 +299,104 @@ def test_generate_teacher_invoice_posts_no_forfeited_row_for_disabled_student(
     assert Decimal(response.data['total_amount']) == expected_pay
 
 
+REFUND_TYPES = {'waived': 'waived_rollover', 'teacher_cancelled': 'teacher_cancel_refund'}
+
+
+def _set_switch(student, enabled):
+    student.student_billing_enabled = enabled
+    student.save(update_fields=['student_billing_enabled'])
+
+
+def _refund_after_approval(client, teacher, school, school_settings, *,
+                           on_at_approval, on_at_generation, exception, balance):
+    """Approve a delivered lesson, mark the exception afterwards (the teacher's
+    adjustment window), optionally flip the switch, generate the teacher
+    invoice. Returns (student, item)."""
+    student = _student(school, teacher, 'ava', enabled=on_at_approval)
+    if balance is not None:
+        StudentCreditAccount.objects.create(student=student, school=school, balance=balance)
+    batch, items = _batch_with_lessons(teacher, school, [student], school_settings)
+    assert _approve(client, batch).status_code == 200
+    item = items[student]
+    BatchLessonItem.objects.filter(pk=item.pk).update(status=exception)
+    _set_switch(student, on_at_generation)
+
+    response = client.post(
+        reverse('management_generate_teacher_invoice', kwargs={'batch_id': batch.id})
+    )
+    assert response.status_code == 200
+    return student, item
+
+
+@pytest.mark.parametrize('exception', ['waived', 'teacher_cancelled'])
+def test_generate_teacher_invoice_posts_no_refund_for_disabled_student(
+    management_client, school, school_settings, teacher_user, exception,
+):
+    """Off at approval, Off at generation."""
+    student, item = _refund_after_approval(
+        management_client, teacher_user, school, school_settings,
+        on_at_approval=False, on_at_generation=False, exception=exception, balance=None,
+    )
+
+    assert not CreditTransaction.objects.filter(source_batch_item=item).exists()
+    assert not StudentCreditAccount.objects.filter(student=student).exists()
+
+
+@pytest.mark.parametrize('exception', ['waived', 'teacher_cancelled'])
+def test_no_free_credit_when_switched_on_after_an_uncharged_approval(
+    management_client, school, school_settings, teacher_user, exception,
+):
+    """Off at approval, On at generation: never charged, so nothing to refund."""
+    price = _lesson_price(school_settings)
+    student, item = _refund_after_approval(
+        management_client, teacher_user, school, school_settings,
+        on_at_approval=False, on_at_generation=True, exception=exception, balance=price,
+    )
+
+    assert not CreditTransaction.objects.filter(source_batch_item=item).exists()
+    assert StudentCreditAccount.objects.get(student=student).balance == price
+
+
+@pytest.mark.parametrize('on_at_generation', [False, True])
+@pytest.mark.parametrize('exception', ['waived', 'teacher_cancelled'])
+def test_charged_lesson_is_refunded_whatever_the_switch_says_now(
+    management_client, school, school_settings, teacher_user, exception, on_at_generation,
+):
+    """On at approval: the posted charge is refunded, Off or On at generation."""
+    price = _lesson_price(school_settings)
+    student, item = _refund_after_approval(
+        management_client, teacher_user, school, school_settings,
+        on_at_approval=True, on_at_generation=on_at_generation,
+        exception=exception, balance=price,
+    )
+
+    assert CreditTransaction.objects.filter(
+        type='lesson_charge', source_batch_item=item
+    ).count() == 1
+    refund = CreditTransaction.objects.get(
+        type=REFUND_TYPES[exception], source_batch_item=item
+    )
+    assert refund.amount == price
+    assert StudentCreditAccount.objects.get(student=student).balance == price
+
+
+def test_charge_posted_as_shortfall_is_refunded_as_before(
+    management_client, school, school_settings, teacher_user,
+):
+    """An empty wallet posts the whole charge as shortfall; it counts as charged."""
+    price = _lesson_price(school_settings)
+    student, item = _refund_after_approval(
+        management_client, teacher_user, school, school_settings,
+        on_at_approval=True, on_at_generation=True, exception='waived',
+        balance=Decimal('0.00'),
+    )
+
+    assert CreditTransaction.objects.filter(type='shortfall', source_batch_item=item).exists()
+    assert CreditTransaction.objects.get(
+        type='waived_rollover', source_batch_item=item
+    ).amount == price
+
+
 def test_approval_charges_only_enabled_students_in_a_mixed_batch(
     management_client, school, school_settings, teacher_user,
 ):

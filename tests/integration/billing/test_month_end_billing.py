@@ -34,6 +34,7 @@ from billing.models import (
     BillableContact,
     StudentInvoice,
 )
+from billing.services import ledger
 
 User = get_user_model()
 
@@ -92,8 +93,9 @@ def _make_item(batch, student, scheduled_date=None, status='completed',
 def _make_student_invoice(batch, student, school, items):
     """Create the approval-time StudentInvoice containing `items` (the charged set).
 
-    Membership in StudentInvoice.lesson_items is what marks an item as charged at
-    approval — generation only writes waived_rollover credits for member items.
+    Also posts the charge row approval writes for each item (MAP-399: the ledger
+    row is what marks an item as charged). These wallets are empty at approval,
+    so the whole charge is a balance-neutral shortfall.
     """
     si = StudentInvoice.objects.create(
         batch=batch,
@@ -111,6 +113,14 @@ def _make_student_invoice(batch, student, school, items):
     si.lesson_items.set(items)
     si.amount = si.calculate_amount()
     si.save(update_fields=['amount'])
+    account, _ = StudentCreditAccount.objects.get_or_create(
+        student=student, school=school, defaults={'balance': Decimal('0.00')},
+    )
+    for item in items:
+        ledger.post(
+            account, type='shortfall', amount=item.student_rate * item.duration,
+            source_batch_item=item,
+        )
     return si
 
 
