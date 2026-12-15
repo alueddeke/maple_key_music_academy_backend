@@ -11,9 +11,14 @@ That is the EXPECTED Wave 0 RED state.
 
 import pytest
 from decimal import Decimal
-from datetime import date, time
+from datetime import date, time, timedelta
 
-from billing.models import PreBillingInvoice, BillableContact, Lesson, StudentCreditAccount
+from django.utils import timezone
+
+from billing.models import (
+    BatchLessonItem, BillableContact, Lesson, MonthlyInvoiceBatch, PreBillingInvoice,
+    StudentCreditAccount,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +322,16 @@ class TestResolvePeriod:
 
 @pytest.mark.django_db
 class TestBillAheadGeneration:
-    """D-04/D-08/D-09/D-10: schedule-sourced future billing with skip + refresh."""
+    """D-09/D-10 with MAP-400: drafts are read from the teacher's rows, which
+    Generate Drafts creates from the schedules."""
+
+    def _prior_lesson(self, student, teacher, school):
+        """History, so the student's first row is not an automatic free trial."""
+        return Lesson.objects.create(
+            teacher=teacher, student=student, school=school, lesson_type='online',
+            scheduled_date=timezone.now() - timedelta(days=90),
+            duration=Decimal('1.00'), status='completed',
+        )
 
     def _future_year_month(self):
         """A period guaranteed to be in the future relative to today."""
@@ -326,16 +340,16 @@ class TestBillAheadGeneration:
     def test_future_period_sources_from_schedule(self, management_client, school,
                                                   teacher_user):
         """
-        Future month with an active schedule but ZERO Lesson rows still produces a
-        draft whose amount derives from generate_lessons_for_month (D-04/D-08).
+        Future month nobody has opened yet: Generate Drafts creates the teacher's
+        rows from the schedule and the amount is their total (MAP-400).
         """
         student, _ = _make_student_with_contact(school)
+        self._prior_lesson(student, teacher_user, school)
         year, month = self._future_year_month()
-        # Active schedule on a fixed weekday; no Lesson rows exist for the future month.
         sched = _make_schedule(teacher_user, student, school, day_of_week=0,
                                student_rate=Decimal('60.00'),
                                duration=Decimal('1.00'))
-        assert Lesson.objects.filter(student=student).count() == 0
+        assert BatchLessonItem.objects.filter(student=student).count() == 0
 
         resp = management_client.post(
             '/api/billing/management/pre-billing/generate/',
@@ -348,7 +362,8 @@ class TestBillAheadGeneration:
         assert len(expected_dates) > 0
         expected_amount = (Decimal('60.00') * Decimal('1.00')) * len(expected_dates)
         assert invoice.amount == expected_amount
-        assert invoice.amount > 0
+        rows = BatchLessonItem.objects.filter(student=student, batch__teacher=teacher_user)
+        assert sorted(rows.values_list('scheduled_date', flat=True)) == expected_dates
 
     def test_future_period_projection_excludes_explicit_trial_item(
         self, management_client, school, teacher_user
@@ -358,7 +373,6 @@ class TestBillAheadGeneration:
         in the same future month is not a schedule date, so the pre-billing draft
         amount is the schedule's dates only; the trial stays at $0 to the student.
         """
-        from billing.models import BatchLessonItem, MonthlyInvoiceBatch
         student, _ = _make_student_with_contact(school)
         student.assigned_teachers.add(teacher_user)
         year, month = self._future_year_month()
@@ -402,6 +416,7 @@ class TestBillAheadGeneration:
         """
         import calendar as _cal
         student, _ = _make_student_with_contact(school)
+        self._prior_lesson(student, teacher_user, school)
         year, month = self._future_year_month()
         sched = _make_schedule(teacher_user, student, school, day_of_week=0,
                                student_rate=Decimal('60.00'),
@@ -448,11 +463,12 @@ class TestBillAheadGeneration:
     def test_rerun_refreshes_draft_and_leaves_sent_untouched(self, management_client,
                                                              school, teacher_user):
         """
-        Re-running generate updates a DRAFT amount to the current schedule, but a
+        Re-running generate updates a DRAFT amount to the teacher's rows, but a
         SENT invoice in the same period is never touched (D-10).
         """
-        # Student A — draft that should refresh after a schedule change.
+        # Student A — draft that should refresh after a row changes.
         student_a, _ = _make_student_with_contact(school)
+        self._prior_lesson(student_a, teacher_user, school)
         # Student B — pre-existing SENT invoice that must stay frozen.
         from django.contrib.auth import get_user_model
         User = get_user_model()
@@ -477,9 +493,8 @@ class TestBillAheadGeneration:
         year, month = self._future_year_month()
         period_start = date(year, month, 1)
 
-        sched_a = _make_schedule(teacher_user, student_a, school, day_of_week=0,
-                                 student_rate=Decimal('60.00'),
-                                 duration=Decimal('1.00'))
+        _make_schedule(teacher_user, student_a, school, day_of_week=0,
+                       student_rate=Decimal('60.00'), duration=Decimal('1.00'))
 
         # First generate → student_a gets a DRAFT.
         resp1 = management_client.post(
@@ -499,9 +514,10 @@ class TestBillAheadGeneration:
             period_end=date(year, month, 28),
         )
 
-        # Change student_a's schedule so the refreshed amount differs.
-        sched_a.student_rate = Decimal('120.00')
-        sched_a.save()
+        # The teacher doubles one lesson's length.
+        row = BatchLessonItem.objects.filter(student=student_a).first()
+        row.duration = row.duration * 2
+        row.save()
 
         # Second generate → DRAFT refreshes; SENT untouched.
         resp2 = management_client.post(
@@ -512,38 +528,29 @@ class TestBillAheadGeneration:
 
         inv_a.refresh_from_db()
         assert inv_a.status == 'draft'
-        assert inv_a.amount != first_amount      # refreshed to new schedule rate
-        assert inv_a.amount > first_amount
+        assert inv_a.amount == first_amount + row.student_rate * Decimal('1.00')
 
         sent.refresh_from_db()
         assert sent.status == 'sent'
         assert sent.amount == Decimal('999.00')  # frozen
 
-    def test_current_period_sources_from_confirmed_lessons(self, management_client,
+    def test_current_period_sources_from_the_teachers_rows(self, management_client,
                                                            school, teacher_user):
         """
-        Current/past period keeps sourcing from confirmed Lesson rows, NOT the
-        schedule projection (D-08 — existing behavior preserved).
+        The current month is read from the teacher's rows like any other month
+        (MAP-400), not from confirmed Lesson records.
         """
-        from django.utils import timezone
         student, _ = _make_student_with_contact(school)
+        self._prior_lesson(student, teacher_user, school)
         today = date.today()
-
-        # A confirmed lesson dated within the CURRENT month.
-        # is_trial must be set explicitly False — Lesson.save() auto-detects a
-        # first-time student as trial and zeroes student_rate otherwise.
-        lesson = Lesson(
-            teacher=teacher_user, student=student, school=school,
-            lesson_type='online', teacher_rate=Decimal('45.00'),
-            student_rate=Decimal('70.00'),
-            scheduled_date=timezone.make_aware(
-                timezone.datetime(today.year, today.month, 1, 15, 0)
-            ),
-            duration=Decimal('1.00'), status='confirmed',
-            is_trial=False,
+        batch = MonthlyInvoiceBatch.objects.create(
+            teacher=teacher_user, school=school, month=today.month, year=today.year,
         )
-        lesson._is_trial_explicitly_set = True
-        lesson.save()
+        row = BatchLessonItem.objects.create(
+            batch=batch, student=student, scheduled_date=today.replace(day=1),
+            start_time='15:00', lesson_type='online', teacher_rate=Decimal('45.00'),
+            student_rate=Decimal('70.00'), duration=Decimal('1.00'), status='completed',
+        )
 
         resp = management_client.post(
             '/api/billing/management/pre-billing/generate/',
@@ -552,5 +559,4 @@ class TestBillAheadGeneration:
         assert resp.status_code == 200, resp.content
 
         invoice = PreBillingInvoice.objects.get(student=student, school=school)
-        # Sourced from the confirmed Lesson row → 70 * 1 = 70.
-        assert invoice.amount == Decimal('70.00')
+        assert invoice.amount == row.student_rate * row.duration
