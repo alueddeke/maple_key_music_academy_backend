@@ -1429,7 +1429,8 @@ def management_generate_teacher_invoice(request, batch_id):
          teacher_cancelled items get the same treatment under their own ledger type,
          teacher_cancel_refund (MAP-271), so reports never mix the two.
       4. Posts ledger forfeited (balance-neutral, source_batch_item=item) per forfeited
-         item — the single no-show record (MAP-186). The student was charged at
+         item of a student on Student Billing (MAP-399: none for a hand-billed
+         student) — the single no-show record (MAP-186). The student was charged at
          approval via lesson_charge/shortfall; this row only records WHY the charge
          stands. Dedup is keyed on the batch item, so re-running never writes a second
          row for the same item.
@@ -1539,9 +1540,12 @@ def _generate_teacher_invoice_locked(request, batch_id, ledger, CreditTransactio
 
     # Forfeited no-show records (MAP-186): balance-neutral ledger rows, one per
     # forfeited item, keyed on the item. The charge itself was posted at
-    # approval (lesson_charge/shortfall).
+    # approval (lesson_charge/shortfall). MAP-399: a student with Student
+    # Billing off is billed by hand and gets no Credits record at all.
     forfeited_credits_written = 0
-    for item in batch.lesson_items.filter(status='forfeited'):
+    for item in batch.lesson_items.filter(
+        status='forfeited', student__student_billing_enabled=True,
+    ):
         charge = item.student_rate * item.duration
         if charge <= Decimal('0.00'):
             continue

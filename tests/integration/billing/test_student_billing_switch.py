@@ -271,6 +271,34 @@ def test_approval_posts_no_ledger_rows_for_disabled_student(
     assert Decimal(payroll.data['total_amount']) == expected_pay
 
 
+def test_generate_teacher_invoice_posts_no_forfeited_row_for_disabled_student(
+    management_client, school, school_settings, teacher_user,
+):
+    """A hand-billed student gets no Credits record at all; the no-show record
+    of a student on Student Billing is still written."""
+    on = _student(school, teacher_user, 'ava', enabled=True)
+    off = _student(school, teacher_user, 'hank', enabled=False)
+    batch, items = _batch_with_lessons(
+        teacher_user, school, [on, off], school_settings, status='forfeited',
+    )
+    assert _approve(management_client, batch).status_code == 200
+
+    response = management_client.post(
+        reverse('management_generate_teacher_invoice', kwargs={'batch_id': batch.id})
+    )
+
+    assert response.status_code == 200
+    assert CreditTransaction.objects.filter(
+        type='forfeited', source_batch_item=items[on]
+    ).count() == 1
+    assert response.data['forfeited_credits_written'] == 1
+    assert not CreditTransaction.objects.filter(source_batch_item=items[off]).exists()
+    assert not StudentCreditAccount.objects.filter(student=off).exists()
+    # Teacher is paid for both no-shows either way.
+    expected_pay = teacher_user.hourly_rate * LESSON_HOURS * len(items)
+    assert Decimal(response.data['total_amount']) == expected_pay
+
+
 def test_approval_charges_only_enabled_students_in_a_mixed_batch(
     management_client, school, school_settings, teacher_user,
 ):
