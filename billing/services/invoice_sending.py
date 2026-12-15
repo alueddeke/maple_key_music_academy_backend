@@ -15,6 +15,7 @@ unchanged:
 """
 import logging
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal
 
 from django.db import transaction
@@ -33,9 +34,13 @@ from .helcim_client import (
     payment_page_url,
 )
 from .email_service import PreBillingEmailService
+from . import lesson_rows
 from billing.metrics import invoices_sent_total
 
 logger = logging.getLogger(__name__)
+
+
+BALANCE_OWING_LABEL = 'Balance owing from earlier lessons'
 
 
 class InvoiceSendConflict(Exception):
@@ -55,12 +60,11 @@ def helcim_invoice_number(invoice_pk, attempt_id):
 
 def projected_items(invoice):
     """
-    Project lesson line items for a bill-ahead invoice from the student's
-    active recurring schedules — the same sourcing generate uses (D-08).
+    Project line items from the student's active recurring schedules.
 
-    Future-period invoices have an EMPTY lessons M2M by design (Lesson rows
-    only exist after batch approval), so display, send, and email must all
-    derive dates from the schedule projection instead.
+    Only for a student who is off Student Billing and still has an old draft,
+    and for a send that was left unresolved before MAP-400. Everyone else is
+    billed from the teacher's rows (services/lesson_rows.py).
     """
     items = []
     excluded = set(invoice.excluded_dates or [])
@@ -150,78 +154,110 @@ def credit_discount(line_items, amount):
     return None
 
 
-def send_single_invoice(invoice, school):
+@dataclass(frozen=True)
+class IssuedInvoice:
+    """What one send asks the family for. The Helcim invoice, the email and the
+    stored snapshot are all built from this, so they cannot differ."""
+    items: list                 # the API's `lessons` shape
+    amount: Decimal
+    balance_owing: Decimal      # part of `amount` owed from earlier lessons
+    excluded_lessons: list      # skipped lessons, for the invoice page
+
+    def helcim_line_items(self):
+        """One line per lesson, plus what is owed from before: Σ − discount == amount."""
+        lines = [
+            {
+                # Helcim requires a sku for line items to appear on the invoice.
+                'sku': f"LESSON-{item['id']}" if item['id'] > 0 else f"LESSON-P{-item['id']}",
+                'description': (
+                    f"Lesson on {item['scheduled_date']}" if item['scheduled_date'] else 'Lesson'
+                ),
+                'quantity': 1,
+                'price': float(Decimal(item['charge'])),
+            }
+            for item in self.items
+        ]
+        if self.balance_owing > Decimal('0.00'):
+            lines.append({
+                'sku': 'BALANCE-OWING',
+                'description': BALANCE_OWING_LABEL,
+                'quantity': 1,
+                'price': float(self.balance_owing),
+            })
+        return lines
+
+
+def issued_lesson_dates(items):
+    """The email's lesson dates, from issued line items."""
+    return [item['scheduled_date'] or 'Unknown' for item in items]
+
+
+def _to_issue(invoice):
     """
-    Send a PreBillingInvoice via Helcim and email — a draft, or an unresolved
-    earlier attempt (status='sending', send_outcome='unknown').
-
-    All HelcimClient HTTP calls are OUTSIDE any transaction.atomic() block
-    per the hard architectural constraint (STATE.md / T-19-03-06).
-
-    MAP-185 contract:
-    - The claim records a fresh attempt id; the Helcim number for the attempt
-      is derived from it. A failure of unknown outcome never returns the row
-      to draft.
-    - Every retry first looks the previous attempt's number up at Helcim and
-      adopts it if present; only if absent does it create, under the new
-      number. A 400 "Invoice Number already existed" on create is "found".
-
-    Args:
-        invoice: PreBillingInvoice instance
-        school: School instance (for URL assembly + email sign-off)
-
-    Raises:
-        InvoiceSendConflict: another caller holds the claim
-        BillableContact.DoesNotExist: if no primary contact found
-        HelcimAPIError: if Helcim create_customer / lookup / create_invoice fails
+    What this send issues. A retry of an unresolved send uses the snapshot its
+    claim stored: Helcim may already hold an invoice with exactly those lines.
     """
-    # Re-assert school isolation (belt-and-suspenders; caller already enforces this)
-    assert invoice.school_id == school.id, (
-        f"School mismatch: invoice.school_id={invoice.school_id} != school.id={school.id}"
-    )
+    if invoice.status == 'sending' and invoice.issued_items is not None:
+        return IssuedInvoice(
+            items=invoice.issued_items,
+            amount=invoice.amount,
+            balance_owing=invoice.issued_balance_owing or Decimal('0.00'),
+            excluded_lessons=invoice.issued_excluded_lessons or [],
+        )
 
-    # Lookup primary billing contact — raises DoesNotExist if missing
-    contact = BillableContact.objects.select_related('student').get(
-        student=invoice.student,
-        is_primary=True,
-    )
+    if invoice.status == 'draft' and lesson_rows.reads_rows(invoice):
+        month = (
+            invoice.student, invoice.school,
+            invoice.period_start.year, invoice.period_start.month,
+        )
+        rows = lesson_rows.billable_rows(*month)
+        due = lesson_rows.amount_due(
+            invoice.student, invoice.school, invoice.period_start, rows,
+        )
+        logger.info('Invoice %s: issuing %s from %s', invoice.pk, due.amount, due)
+        return IssuedInvoice(
+            items=[lesson_rows.row_line(row) for row in rows],
+            amount=due.amount,
+            balance_owing=due.balance_owing,
+            excluded_lessons=[
+                lesson_rows.excluded_lesson(row) for row in lesson_rows.excluded_rows(*month)
+            ],
+        )
 
-    # Build line items — one per lesson, price = student_rate × duration.
-    # Bill-ahead invoices have an empty M2M (Lesson rows only exist after
-    # batch approval, D-08) — project dates from the recurring schedules,
-    # exactly as generate did.
-    lessons = list(invoice.lessons.all().order_by('scheduled_date'))
+    # A draft made from Lesson records, a student off Student Billing, or a send
+    # left unresolved before MAP-400: its amount was fixed from the projection
+    # and Helcim may hold it, so its retry must project the same lines.
+    lessons = list(invoice.lessons.select_related('teacher').order_by('scheduled_date'))
     projected = projected_items(invoice) if not lessons else []
+    items = issued_line_items(lessons, projected)
+    amount = invoice.amount
+    if projected and invoice.status == 'draft':
+        # The schedules or the wallet may have changed since the draft was made.
+        credit = (
+            StudentCreditAccount.objects
+            .filter(student=invoice.student, school=invoice.school)
+            .values_list('balance', flat=True).first()
+        ) or Decimal('0.00')
+        gross = sum((Decimal(item['charge']) for item in items), Decimal('0.00'))
+        amount = max(Decimal('0.00'), gross - credit)
+    return IssuedInvoice(
+        items=items, amount=amount, balance_owing=Decimal('0.00'), excluded_lessons=[],
+    )
 
-    # Guard: reject zero-lesson invoices before hitting Helcim
-    if not lessons and not projected:
-        # status_code=400: validation failure, so the send-run worker never
-        # retries it (a bare HelcimAPIError reads as a transient network error).
+
+def _claim(invoice, issued):
+    """
+    Refuse an invoice that cannot be sent, then claim it and store what is
+    issued. Returns (previous attempt's Helcim number or None, new number).
+    """
+    # status_code=400: validation failures, so the send-run worker never
+    # retries them (a bare HelcimAPIError reads as a transient network error).
+    if not issued.items:
         raise HelcimAPIError(
             'This invoice has no lesson dates. Add lessons before sending.',
             status_code=400,
         )
-
-    # Schedule-sourced drafts: schedules (or credit) may have changed since
-    # the draft was generated — recompute so stored amount, email, and the
-    # Helcim page all agree at the moment of sending. The claim below writes
-    # it, so every later attempt of this send uses the amount the Helcim
-    # invoice was created with (MAP-185).
-    if projected and invoice.status == 'draft':
-        gross_projected = sum(
-            (item['rate'] * item['duration'] for item in projected),
-            Decimal('0.00'),
-        ).quantize(Decimal('0.01'))
-        try:
-            credit_balance = StudentCreditAccount.objects.get(
-                student=invoice.student, school=invoice.school
-            ).balance
-        except StudentCreditAccount.DoesNotExist:
-            credit_balance = Decimal('0.00')
-        invoice.amount = max(Decimal('0.00'), gross_projected - credit_balance)
-
-    if invoice.amount is None or invoice.amount == 0:
-        # status_code=400: validation failure — see the no-lesson guard above.
+    if not issued.amount:
         raise HelcimAPIError(
             'This invoice has a $0.00 balance. Only invoices with an amount owing can be sent.',
             status_code=400,
@@ -251,7 +287,10 @@ def send_single_invoice(invoice, school):
         status='sending',
         send_outcome='unknown',
         send_attempt_id=new_attempt_id,
-        amount=invoice.amount,
+        amount=issued.amount,
+        issued_items=issued.items,
+        issued_excluded_lessons=issued.excluded_lessons,
+        issued_balance_owing=issued.balance_owing,
     )
     if not claimed:
         raise InvoiceSendConflict(
@@ -262,7 +301,63 @@ def send_single_invoice(invoice, school):
     invoice.status = 'sending'
     invoice.send_outcome = 'unknown'
     invoice.send_attempt_id = new_attempt_id
-    number = helcim_invoice_number(invoice.pk, new_attempt_id)
+    invoice.amount = issued.amount
+    invoice.issued_items = issued.items
+    invoice.issued_excluded_lessons = issued.excluded_lessons
+    invoice.issued_balance_owing = issued.balance_owing
+    return previous_number, helcim_invoice_number(invoice.pk, new_attempt_id)
+
+
+def send_single_invoice(invoice, school):
+    """
+    Send a PreBillingInvoice via Helcim and email — a draft, or an unresolved
+    earlier attempt (status='sending', send_outcome='unknown').
+
+    All HelcimClient HTTP calls are OUTSIDE any transaction.atomic() block
+    per the hard architectural constraint (STATE.md / T-19-03-06).
+
+    MAP-185 contract:
+    - The claim records a fresh attempt id; the Helcim number for the attempt
+      is derived from it. A failure of unknown outcome never returns the row
+      to draft.
+    - Every retry first looks the previous attempt's number up at Helcim and
+      adopts it if present; only if absent does it create, under the new
+      number. A 400 "Invoice Number already existed" on create is "found".
+
+    MAP-400: the claim also stores what is issued (lines, amount, balance
+    owing, skipped lessons), read from the teacher's rows at that moment. The
+    Helcim invoice, the email and every retry use that snapshot.
+
+    Args:
+        invoice: PreBillingInvoice instance
+        school: School instance (for URL assembly + email sign-off)
+
+    Raises:
+        InvoiceSendConflict: another caller holds the claim
+        BillableContact.DoesNotExist: if no primary contact found
+        HelcimAPIError: if Helcim create_customer / lookup / create_invoice fails
+    """
+    # Re-assert school isolation (belt-and-suspenders; caller already enforces this)
+    assert invoice.school_id == school.id, (
+        f"School mismatch: invoice.school_id={invoice.school_id} != school.id={school.id}"
+    )
+
+    # Lookup primary billing contact — raises DoesNotExist if missing
+    contact = BillableContact.objects.select_related('student').get(
+        student=invoice.student,
+        is_primary=True,
+    )
+
+    if invoice.status == 'draft' and lesson_rows.reads_rows(invoice):
+        # A schedule added since the draft was opened must not be missed.
+        lesson_rows.sync_student_months(invoice.student, invoice.school, invoice.period_start)
+        invoice.refresh_from_db(fields=['excluded_dates', 'issued_excluded_lessons'])
+
+    # Read and claim under the invoice lock, so a Skip cannot land between them.
+    with transaction.atomic():
+        PreBillingInvoice.objects.select_for_update().get(pk=invoice.pk)
+        issued = _to_issue(invoice)
+        previous_number, number = _claim(invoice, issued)
 
     try:
         # Lazy customer creation — OUTSIDE transaction (Helcim HTTP call must not be wrapped)
@@ -278,34 +373,7 @@ def send_single_invoice(invoice, school):
                 )
             contact.helcim_customer_id = customer_id
 
-        if projected:
-            line_items = [
-                {
-                    # Helcim requires a sku for line items to appear on the invoice.
-                    'sku': f'LESSON-P{i + 1}',
-                    'description': f"Lesson on {item['date'].isoformat()}",
-                    'quantity': 1,
-                    'price': float(item['rate'] * item['duration']),
-                }
-                for i, item in enumerate(projected)
-            ]
-        else:
-            line_items = [
-                {
-                    'sku': f'LESSON-{l.pk}',
-                    'description': (
-                        f"Lesson on {l.scheduled_date.date().strftime('%Y-%m-%d')}"
-                        if l.scheduled_date is not None
-                        else 'Lesson'
-                    ),
-                    'quantity': 1,
-                    'price': float(
-                        Decimal(str(l.student_rate)) * Decimal(str(l.duration))
-                    ),
-                }
-                for l in lessons
-            ]
-
+        line_items = issued.helcim_line_items()
         client = HelcimClient(school=school)
         helcim_response = None
 
@@ -325,7 +393,7 @@ def send_single_invoice(invoice, school):
                     currency='CAD',
                     line_items=line_items,
                     customer_id=contact.helcim_customer_id,
-                    discount=credit_discount(line_items, invoice.amount),
+                    discount=credit_discount(line_items, issued.amount),
                     invoice_number=number,
                 )
             except HelcimInvoiceNumberExists:
@@ -353,33 +421,22 @@ def send_single_invoice(invoice, school):
         invoice.payment_token = helcim_response['token']
         invoice.status = 'sent'
         invoice.send_outcome = 'sent'
-        # Snapshot the issued line items (MAP-186): from here on the invoice
-        # displays these, never a re-projection of the current schedules.
-        invoice.issued_items = issued_line_items(lessons, projected)
         invoice.save()
     invoices_sent_total.labels(result='sent').inc()
 
     # Email OUTSIDE atomic + after DB commit. Failure is recorded on the
     # invoice (email_sent/email_error) so management can resend or copy the
     # payment link from the UI — a failed email is recoverable, not silent.
-    if projected:
-        lesson_dates = [item['date'].strftime('%Y-%m-%d') for item in projected]
-    else:
-        lesson_dates = [
-            l.scheduled_date.date().strftime('%Y-%m-%d')
-            if l.scheduled_date is not None
-            else 'Unknown'
-            for l in lessons
-        ]
     period_label = invoice.period_start.strftime('%B %Y')
     email_result, email_message = PreBillingEmailService.send_payment_request(
         contact.email,
         contact.student.get_full_name(),
         school,
         period_label,
-        invoice.amount,
-        lesson_dates,
+        issued.amount,
+        issued_lesson_dates(issued.items),
         payment_url,
+        balance_owing=issued.balance_owing,
     )
     invoice.email_sent = email_result
     invoice.email_error = '' if email_result else email_message

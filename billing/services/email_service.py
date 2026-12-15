@@ -130,6 +130,7 @@ class PreBillingEmailService:
         amount,
         lesson_dates: list,
         payment_url: str,
+        balance_owing=None,
     ) -> tuple:
         """
         Send a payment-request email to a billing contact.
@@ -146,6 +147,8 @@ class PreBillingEmailService:
             amount: Decimal invoice amount
             lesson_dates: list of date objects or strings for the lesson schedule
             payment_url: full Helcim hosted-payment URL for the parent to pay
+            balance_owing: Decimal part of `amount` owed from earlier lessons;
+                shown on its own line when above zero (MAP-400)
 
         Returns:
             tuple[bool, str] — (True, 'Email sent successfully') on success,
@@ -162,10 +165,14 @@ class PreBillingEmailService:
                 .first()
             )
             subject = f"{school_name} — invoice for {period_label}"
+            owing_line = (
+                f"Balance owing from earlier lessons: ${balance_owing:.2f}\n"
+                if balance_owing else ''
+            )
             body = (
                 f"Dear {contact_name},\n\n"
                 f"Please find your invoice for {period_label} below.\n\n"
-                f"Amount Due: ${amount:.2f}\n\n"
+                f"Amount Due: ${amount:.2f}\n{owing_line}\n"
                 f"Lesson Dates:\n"
                 + "\n".join(f"  - {d}" for d in lesson_dates)
                 + f"\n\nPay online: {payment_url}\n\n"

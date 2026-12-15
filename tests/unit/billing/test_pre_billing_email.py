@@ -16,7 +16,7 @@ PAYMENT_URL = 'https://example.myhelcim.com/order/?token=abc123'
 LESSON_DATES = ['2026-10-04', '2026-10-11']
 
 
-def _send(school):
+def _send(school, **kwargs):
     return PreBillingEmailService.send_payment_request(
         'parent@example.com',
         'Pat Parent',
@@ -25,6 +25,7 @@ def _send(school):
         Decimal('120.00'),
         LESSON_DATES,
         PAYMENT_URL,
+        **kwargs,
     )
 
 
@@ -85,3 +86,17 @@ def test_plain_text_body_with_exactly_one_payment_url(school_settings):
     assert mail.outbox[0].body.count(PAYMENT_URL) == 1
     for lesson_date in LESSON_DATES:
         assert lesson_date in mail.outbox[0].body
+
+
+@pytest.mark.django_db
+def test_balance_owing_line_only_when_something_is_owed(school_settings):
+    """MAP-400: the family sees which part of the amount is from earlier lessons."""
+    _send(school_settings.school, balance_owing=Decimal('25.00'))
+    _send(school_settings.school, balance_owing=Decimal('0.00'))
+    _send(school_settings.school)
+
+    with_owing, zero, not_given = (message.body for message in mail.outbox)
+    assert 'Balance owing from earlier lessons: $25.00' in with_owing
+    assert 'Amount Due: $120.00' in with_owing
+    assert 'Balance owing' not in zero
+    assert zero == not_given

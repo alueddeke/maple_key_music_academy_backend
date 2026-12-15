@@ -37,6 +37,7 @@ LESSON_KEYS = {
 }
 TRIAL_LESSON_KEYS = {
     'id', 'student', 'student_name', 'scheduled_date', 'start_time', 'duration',
+    'billing_excluded',  # MAP-400: locked by management, never null
     'schedule_duration',  # MAP-313: null here, a trial is never schedule-sourced
     'original_scheduled_date', 'original_start_time',  # MAP-263: null until moved
     'lesson_type', 'teacher_rate', 'student_rate', 'status', 'cancellation_reason',

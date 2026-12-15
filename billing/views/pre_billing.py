@@ -34,14 +34,15 @@ from ..models import (
     BillableContact,
     Lesson,
     StudentCreditAccount,
-    RecurringLessonsSchedule,
 )
 from ..services.helcim_client import HelcimClient, HelcimAPIError, payment_page_url
 from ..services.email_service import PreBillingEmailService
+from ..services import lesson_rows
 from ..services.invoice_sending import (
     InvoiceSendConflict,
     credit_discount as _credit_discount,
     helcim_invoice_number as _helcim_invoice_number,
+    issued_lesson_dates as _issued_lesson_dates,
     issued_line_items as _issued_line_items,
     projected_items as _projected_items,
     send_single_invoice as _send_single_invoice,
@@ -141,29 +142,77 @@ def _resolve_period(request):
 
 
 
+def _draft_from_rows(invoice):
+    """The lesson-derived keys of a draft: a live view of the teacher's rows (MAP-400)."""
+    month = (
+        invoice.student, invoice.school,
+        invoice.period_start.year, invoice.period_start.month,
+    )
+    rows = lesson_rows.billable_rows(*month)
+    due = lesson_rows.amount_due(invoice.student, invoice.school, invoice.period_start, rows)
+    return {
+        # True although the lines are rows: they are not removable Lesson
+        # records, and the page offers Skip only on a projected draft.
+        'is_projected': True,
+        'lessons': [lesson_rows.row_line(row) for row in rows],
+        'excluded_lessons': [
+            lesson_rows.excluded_lesson(row) for row in lesson_rows.excluded_rows(*month)
+        ],
+        'teacher_cancelled_dates': lesson_rows.teacher_cancelled_dates(*month),
+        'amount': str(due.amount),
+        'balance_owing': str(due.balance_owing),
+    }
+
+
+def _draft_not_from_rows(invoice, lessons):
+    """An old draft: made from Lesson records, or a student off Student Billing."""
+    projected = _projected_items(invoice) if not lessons else []
+    return {
+        'is_projected': bool(projected) or (not lessons and bool(invoice.excluded_dates)),
+        'lessons': _issued_line_items(lessons, projected),
+        'excluded_lessons': [],
+        'teacher_cancelled_dates': [],
+        'amount': str(invoice.amount),
+        'balance_owing': '0.00',
+    }
+
+
+def _issued_snapshot(invoice, lessons):
+    """Past draft: only what was issued (MAP-186), whatever the rows say now."""
+    line_items = invoice.issued_items or []
+    return {
+        'is_projected': not lessons and bool(line_items),
+        'lessons': line_items,
+        'excluded_lessons': invoice.issued_excluded_lessons or [],
+        'teacher_cancelled_dates': [],
+        'amount': str(invoice.amount),
+        'balance_owing': str(invoice.issued_balance_owing or Decimal('0.00')),
+    }
+
+
+def _lesson_view(invoice):
+    lessons = list(invoice.lessons.select_related('teacher').order_by('scheduled_date'))
+    if invoice.status != 'draft':
+        return _issued_snapshot(invoice, lessons)
+    if invoice.student.student_billing_enabled and not lessons:
+        return _draft_from_rows(invoice)
+    return _draft_not_from_rows(invoice, lessons)
+
+
 def _serialize_invoice(invoice):
     """Return a dict representation of a PreBillingInvoice for API responses."""
-    lessons = list(invoice.lessons.select_related('teacher').order_by('scheduled_date'))
     contact = BillableContact.objects.filter(
         student=invoice.student, is_primary=True
     ).only('email').first()
-    if invoice.status == 'draft':
-        # Bill-ahead drafts (empty M2M) display projected schedule dates with
-        # synthetic negative ids — they are not removable Lesson rows.
-        projected = _projected_items(invoice) if not lessons else []
-        line_items = _issued_line_items(lessons, projected)
-        is_projected = bool(projected) or (not lessons and bool(invoice.excluded_dates))
-    else:
-        # Issued invoices are snapshots (MAP-186): display only what was sent,
-        # never re-project from the current schedules.
-        line_items = invoice.issued_items or []
-        is_projected = not lessons and bool(line_items)
+    view = _lesson_view(invoice)
+    # excluded_dates: the dates of excluded_lessons. The stored list is read
+    # only on invoices from before MAP-400, where it is the record.
+    excluded_dates = {lesson['scheduled_date'] for lesson in view['excluded_lessons']}
     return {
-        'is_projected': is_projected,
-        'excluded_dates': sorted(invoice.excluded_dates or []),
+        **view,
+        'excluded_dates': sorted(excluded_dates | set(invoice.excluded_dates or [])),
         'id': invoice.id,
         'status': invoice.status,
-        'amount': str(invoice.amount),
         'period_start': str(invoice.period_start),
         'period_end': str(invoice.period_end),
         'helcim_invoice_id': invoice.helcim_invoice_id,
@@ -182,7 +231,6 @@ def _serialize_invoice(invoice):
             'email': invoice.student.email,
             'contact_email': contact.email if contact else invoice.student.email,
         },
-        'lessons': line_items,
     }
 
 
@@ -200,28 +248,22 @@ def management_pre_billing_generate(request):
 
     Incrementally generate draft PreBillingInvoice rows for the billable students
     of request.user.school who are on Student Billing (MAP-399), have a primary
-    BillableContact AND do not already have a sent/adjusted PreBillingInvoice for
-    the period. A student with Student Billing off gets no draft and no refresh
+    BillableContact AND do not already have an issued PreBillingInvoice for
+    the period. Any month: the teachers' Monthly Invoices for it are created and
+    synced first, and the draft is a view of the student's rows (MAP-400). A student with Student Billing off gets no draft and no refresh
     of an existing one; they are counted in ``skipped_not_enabled``.
 
     Idempotent and safe to call multiple times — supports wave-based batch
     approval where teachers submit at different times during the month.
-    Students with an existing invoice (draft/sent/adjusted) are skipped so
-    previously sent invoices are never duplicated.
+    An existing draft is refreshed; an issued invoice is never touched.
     """
     school = request.user.school
     period_start, period_end = _resolve_period(request)
 
-    # Sourcing precedence (D-08): FUTURE periods project from RecurringLessonsSchedule
-    # (Lesson rows only exist after batch approval); CURRENT/PAST periods source from
-    # actual confirmed Lesson rows (existing behavior preserved).
-    today = date.today()
-    is_future = (period_start.year, period_start.month) > (today.year, today.month)
-
     generated = 0
     skipped_existing = 0
     skipped_no_contact = 0
-    skipped_no_schedule = 0  # D-09: students with zero projected/actual lessons
+    skipped_no_schedule = 0  # D-09: students with no billable lesson in the month
     skipped_not_enabled = 0  # MAP-399: Student Billing off (hand-billed)
 
     # Map existing invoices for this period so drafts can be refreshed in place (D-10)
@@ -234,6 +276,7 @@ def management_pre_billing_generate(request):
         )
     }
 
+    synced = set()  # teacher months already synced in this run
     active_students = User.objects.billable_students(school)
 
     for student in active_students:
@@ -244,8 +287,8 @@ def management_pre_billing_generate(request):
 
         existing = existing_by_student.get(student.id)
 
-        # D-10: sent/adjusted invoices are frozen — never touched on re-run.
-        if existing is not None and existing.status in ('sent', 'adjusted'):
+        # D-10: issued invoices are frozen — never touched on re-run.
+        if existing is not None and existing.status != 'draft':
             skipped_existing += 1
             continue
 
@@ -256,104 +299,15 @@ def management_pre_billing_generate(request):
             skipped_no_contact += 1
             continue
 
-        if is_future:
-            # FUTURE: project lessons from each active recurring schedule (D-04/D-08).
-            # No Lesson rows are created; the M2M stays empty and amount is computed
-            # from the projected dates. Mirrors get_scheduled_lessons_data pattern.
-            schedules = RecurringLessonsSchedule.objects.filter(
-                student=student,
-                school=school,
-                is_active=True,
-            )
-            projected_count = 0
-            gross = Decimal('0.00')
-            for sched in schedules:
-                dates = sched.generate_lessons_for_month(
-                    period_start.year, period_start.month
-                )
-                projected_count += len(dates)
-                gross += (
-                    Decimal(str(sched.student_rate))
-                    * Decimal(str(sched.duration))
-                    * len(dates)
-                )
-            has_lessons = projected_count > 0
-            lessons = None  # no real Lesson rows for future periods
-        else:
-            # CURRENT/PAST: source from actual confirmed Lesson rows (unchanged).
-            lessons = Lesson.objects.filter(
-                student=student,
-                school=school,
-                status='confirmed',
-                scheduled_date__date__range=(period_start, period_end),
-            )
-            # Gross amount: sum of student_rate × duration for each lesson
-            # Formula matches Lesson.student_cost() pattern (models.py:334-341)
-            gross = sum(
-                (
-                    Decimal(str(l.student_rate)) * Decimal(str(l.duration))
-                    for l in lessons
-                ),
-                Decimal('0.00'),
-            )
-            has_lessons = lessons.exists()
-
-        # D-09: no lessons projected/actual → do NOT create a $0 draft. Skip and count.
-        if not has_lessons:
+        # D-09: no billable lesson → no $0 draft. Skip and count.
+        invoice, refreshed = lesson_rows.refresh_draft(student, school, period_start, synced)
+        if invoice is None:
             skipped_no_schedule += 1
-            continue
-
-        # Read credit balance OUTSIDE atomic per Pitfall 6
-        try:
-            credit = StudentCreditAccount.objects.get(
-                student=student,
-                school=school,
-            ).balance
-        except StudentCreditAccount.DoesNotExist:
-            credit = Decimal('0.00')
-
-        amount = max(Decimal('0.00'), gross - credit)
-
-        # Minimal atomic block for PreBillingInvoice creation/refresh + M2M set.
-        # get_or_create on (student, school, period_start) is race-safe under the
-        # unique_prebilling_per_student_period constraint.
-        with transaction.atomic():
-            invoice, created = PreBillingInvoice.objects.get_or_create(
-                student=student,
-                school=school,
-                period_start=period_start,
-                defaults={
-                    'status': 'draft',
-                    'amount': amount,
-                    'period_end': period_end,
-                },
-            )
-            if created:
-                if lessons is not None:
-                    invoice.lessons.set(lessons)
-                generated += 1
-            elif invoice.status == 'draft':
-                # D-10: refresh existing DRAFT to current schedule amount + lessons.
-                # Management-skipped dates survive the refresh: recompute from
-                # the filtered projection instead of the raw schedule gross.
-                if is_future and invoice.excluded_dates:
-                    filtered_gross = sum(
-                        (item['rate'] * item['duration']
-                         for item in _projected_items(invoice)),
-                        Decimal('0.00'),
-                    )
-                    amount = max(Decimal('0.00'), filtered_gross - credit)
-                invoice.amount = amount
-                invoice.period_end = period_end
-                invoice.save(update_fields=['amount', 'period_end'])
-                if lessons is not None:
-                    invoice.lessons.set(lessons)
-                else:
-                    invoice.lessons.clear()
-                generated += 1
-            else:
-                # Defensive: any non-draft slipped through (race) — leave untouched.
-                skipped_existing += 1
+        elif refreshed:
+            generated += 1
+        else:
+            # Sent by someone else while this run was working.
+            skipped_existing += 1
 
     return Response(
         {
@@ -405,7 +359,8 @@ def management_pre_billing_detail(request, invoice_id):
     GET /api/billing/management/pre-billing/<invoice_id>/
 
     Return a single PreBillingInvoice scoped to request.user.school.
-    Cross-school lookup returns 404 (T-19-03-02).
+    Cross-school lookup returns 404 (T-19-03-02). Opening a draft first adds
+    the schedules' missing lessons to the teachers' months (MAP-400).
     """
     try:
         invoice = PreBillingInvoice.objects.get(
@@ -417,6 +372,9 @@ def management_pre_billing_detail(request, invoice_id):
             {'error': 'Invoice not found'},
             status=status.HTTP_404_NOT_FOUND,
         )
+    if invoice.status == 'draft' and lesson_rows.reads_rows(invoice):
+        lesson_rows.sync_student_months(invoice.student, invoice.school, invoice.period_start)
+        invoice.refresh_from_db()
     return Response(_serialize_invoice(invoice))
 
 
@@ -799,7 +757,10 @@ def management_pre_billing_resend_email(request, invoice_id):
 
     payment_url = payment_page_url(invoice.payment_token, invoice.school)
     resend_lessons = list(invoice.lessons.all().order_by('scheduled_date'))
-    if resend_lessons:
+    if invoice.issued_items is not None:
+        # The same lessons the first email named, whatever the rows say now.
+        lesson_dates = _issued_lesson_dates(invoice.issued_items)
+    elif resend_lessons:
         lesson_dates = [
             l.scheduled_date.date().strftime('%Y-%m-%d')
             if l.scheduled_date is not None
@@ -807,7 +768,7 @@ def management_pre_billing_resend_email(request, invoice_id):
             for l in resend_lessons
         ]
     else:
-        # Bill-ahead invoice — dates come from the schedule projection
+        # Issued before snapshots existed (MAP-186)
         lesson_dates = [
             item['date'].strftime('%Y-%m-%d') for item in _projected_items(invoice)
         ]
@@ -819,6 +780,7 @@ def management_pre_billing_resend_email(request, invoice_id):
         invoice.amount,
         lesson_dates,
         payment_url,
+        balance_owing=invoice.issued_balance_owing,
     )
     invoice.email_sent = email_result
     invoice.email_error = '' if email_result else email_message
@@ -832,14 +794,50 @@ def management_pre_billing_resend_email(request, invoice_id):
     return Response(_serialize_invoice(invoice))
 
 
+def _toggle_lesson(request, invoice, lesson_date, skip):
+    """
+    Skip or Restore one lesson of a draft (MAP-400, ruling 9B). The teacher's
+    row is the only thing written; the amount follows from the rows.
+    """
+    lesson_id = request.data.get('lesson_id')
+    if not isinstance(lesson_id, int) or isinstance(lesson_id, bool):
+        return Response(
+            {'error': 'lesson_id is required and must be an integer'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    toggle = lesson_rows.skip_lesson if skip else lesson_rows.restore_lesson
+    try:
+        with transaction.atomic():
+            # Locked so a send cannot read the rows halfway through.
+            invoice = (
+                PreBillingInvoice.objects
+                .select_for_update(of=('self',)).select_related('student', 'school')
+                .get(pk=invoice.pk)
+            )
+            if invoice.status != 'draft':
+                raise lesson_rows.LessonToggleError('Dates can only be skipped on draft invoices')
+            row = toggle(invoice, lesson_id, lesson_date)
+            invoice.amount = lesson_rows.amount_due(
+                invoice.student, invoice.school, invoice.period_start,
+            ).amount
+            invoice.save(update_fields=['amount', 'updated_at'])
+    except lesson_rows.LessonToggleError as e:
+        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+    logger.info(
+        'Invoice %s: lesson row %s (%s) %s by user=%s, amount now %s',
+        invoice.pk, row.pk, lesson_date, 'skipped' if skip else 'restored',
+        request.user.id, invoice.amount,
+    )
+    return Response(_serialize_invoice(invoice))
+
+
 def _toggle_projected_date(request, invoice_id, skip):
     """
-    Shared body for skip-date / restore-date.
+    Shared body for skip-date / restore-date, on draft invoices.
 
-    Draft, schedule-projected invoices only — one-off date exclusions for a
-    known absence. The schedule itself is untouched; recurring changes belong
-    on the schedule (or a pause), not here. Amount is recomputed from the
-    filtered projection minus current credit, mirroring generate.
+    A student on Student Billing: one lesson row (_toggle_lesson). An old draft
+    of a student who is off: a date left out of the schedule projection, and
+    the amount is recomputed from what is left minus current credit.
     """
     try:
         invoice = PreBillingInvoice.objects.get(
@@ -868,6 +866,9 @@ def _toggle_projected_date(request, invoice_id, skip):
             {'error': 'date must be YYYY-MM-DD'},
             status=status.HTTP_400_BAD_REQUEST,
         )
+
+    if invoice.student.student_billing_enabled:
+        return _toggle_lesson(request, invoice, target, skip)
 
     excluded = set(invoice.excluded_dates or [])
     if skip:
@@ -912,7 +913,7 @@ def _toggle_projected_date(request, invoice_id, skip):
 @permission_classes([IsAuthenticated])
 @management_required
 def management_pre_billing_skip_date(request, invoice_id):
-    """POST /api/billing/management/pre-billing/<invoice_id>/skip-date/  {date: YYYY-MM-DD}"""
+    """POST /api/billing/management/pre-billing/<invoice_id>/skip-date/  {date: YYYY-MM-DD, lesson_id}"""
     return _toggle_projected_date(request, invoice_id, skip=True)
 
 
@@ -920,5 +921,5 @@ def management_pre_billing_skip_date(request, invoice_id):
 @permission_classes([IsAuthenticated])
 @management_required
 def management_pre_billing_restore_date(request, invoice_id):
-    """POST /api/billing/management/pre-billing/<invoice_id>/restore-date/  {date: YYYY-MM-DD}"""
+    """POST /api/billing/management/pre-billing/<invoice_id>/restore-date/  {date: YYYY-MM-DD, lesson_id}"""
     return _toggle_projected_date(request, invoice_id, skip=False)

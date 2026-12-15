@@ -14,7 +14,7 @@ Unit tests for pre-billing send hardening:
 
 import threading
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest import mock
 
@@ -26,6 +26,7 @@ from rest_framework.test import APIClient
 from datetime import time
 
 from billing.models import (
+    BatchLessonItem,
     PreBillingInvoice,
     BillableContact,
     Lesson,
@@ -329,8 +330,22 @@ def test_resend_email_rejects_draft_invoice(management_client, school, teacher_u
     assert response.status_code == 400
 
 
+def _lesson_id(client, invoice, day):
+    """Open the invoice and return the row id of the line on `day`."""
+    data = client.get(
+        reverse('management_pre_billing_detail', kwargs={'invoice_id': invoice.id})
+    ).data
+    return next(l['id'] for l in data['lessons'] if l['scheduled_date'] == day)
+
+
 def _projected_invoice(school, teacher_user, student, amount='0.00'):
-    """Bill-ahead invoice: empty lessons M2M + an active weekly schedule."""
+    """Draft read from the teacher's rows, which an active weekly schedule fills (MAP-400)."""
+    # History, so the first row is not an automatic free trial.
+    Lesson.objects.create(
+        teacher=teacher_user, student=student, school=school, lesson_type='online',
+        scheduled_date=datetime(2026, 1, 5, 15, 0, tzinfo=timezone.utc),
+        duration=Decimal('1.00'), status='completed',
+    )
     RecurringLessonsSchedule.objects.create(
         teacher=teacher_user,
         student=student,
@@ -357,8 +372,8 @@ def _projected_invoice(school, teacher_user, student, amount='0.00'):
 @pytest.mark.django_db
 def test_projected_invoice_sends_with_schedule_line_items(management_client, school, teacher_user):
     """
-    Bill-ahead invoices have an empty M2M — send must project line items from
-    the recurring schedule instead of rejecting with 'no lesson dates'.
+    Send creates the teacher's missing rows and bills them, instead of
+    rejecting with 'no lesson dates'.
     October 2026 has 4 Mondays → 4 line items × $60, amount recomputed to 240.
     """
     student = _student_with_contact(school, 'projected')
@@ -375,10 +390,11 @@ def test_projected_invoice_sends_with_schedule_line_items(management_client, sch
     line_items = kwargs['line_items']
     assert len(line_items) == 4  # Mondays in Oct 2026: 5, 12, 19, 26
     assert all(li['price'] == 60.0 for li in line_items)
-    assert all(li['sku'].startswith('LESSON-P') for li in line_items)
+    rows = BatchLessonItem.objects.filter(student=student)
+    assert {li['sku'] for li in line_items} == {f'LESSON-{row.pk}' for row in rows}
     invoice.refresh_from_db()
     assert invoice.status == 'sent'
-    assert invoice.amount == Decimal('240.00')  # recomputed from projection
+    assert invoice.amount == Decimal('240.00')  # recomputed from the rows
 
 
 @pytest.mark.django_db
@@ -405,7 +421,7 @@ def test_projected_invoice_send_applies_current_credit(management_client, school
 
 @pytest.mark.django_db
 def test_projected_invoice_detail_lists_projected_dates(management_client, school, teacher_user):
-    """Detail endpoint shows the projected schedule dates, flagged is_projected."""
+    """Detail endpoint shows the teacher's rows by their own ids, flagged is_projected."""
     student = _student_with_contact(school, 'projdetail')
     invoice = _projected_invoice(school, teacher_user, student, '240.00')
 
@@ -416,21 +432,25 @@ def test_projected_invoice_detail_lists_projected_dates(management_client, schoo
     assert response.data['is_projected'] is True
     dates = [l['scheduled_date'] for l in response.data['lessons']]
     assert dates == ['2026-10-05', '2026-10-12', '2026-10-19', '2026-10-26']
-    assert all(l['id'] < 0 for l in response.data['lessons'])
+    rows = BatchLessonItem.objects.filter(student=student).order_by('scheduled_date')
+    assert [l['id'] for l in response.data['lessons']] == [row.pk for row in rows]
 
 
 @pytest.mark.django_db
 def test_skip_date_recomputes_amount_and_send_omits_it(management_client, school, teacher_user):
     """
-    Skipping a projected date drops it from amount, line items, and restores
-    cleanly. Oct 2026 Mondays: 5, 12, 19, 26 @ $60 → gross 240.
+    Skipping one lesson drops it from amount and line items. Oct 2026 Mondays: 5, 12, 19, 26 @ $60 → gross 240.
     """
     student = _student_with_contact(school, 'skipdate')
     invoice = _projected_invoice(school, teacher_user, student, '240.00')
     skip_url = reverse('management_pre_billing_skip_date', kwargs={'invoice_id': invoice.id})
 
     # Skip Oct 12 → amount 180, date listed in excluded_dates
-    response = management_client.post(skip_url, {'date': '2026-10-12'}, format='json')
+    response = management_client.post(
+        skip_url,
+        {'date': '2026-10-12', 'lesson_id': _lesson_id(management_client, invoice, '2026-10-12')},
+        format='json',
+    )
     assert response.status_code == 200
     assert response.data['amount'] == '180.00'
     assert response.data['excluded_dates'] == ['2026-10-12']
@@ -459,30 +479,39 @@ def test_restore_date_and_guards(management_client, school, teacher_user):
     skip_url = reverse('management_pre_billing_skip_date', kwargs={'invoice_id': invoice.id})
     restore_url = reverse('management_pre_billing_restore_date', kwargs={'invoice_id': invoice.id})
 
-    # Not a projected date → 400
+    lesson = {
+        'date': '2026-10-05',
+        'lesson_id': _lesson_id(management_client, invoice, '2026-10-05'),
+    }
+
+    # Not that lesson's date → 400
     assert management_client.post(
-        skip_url, {'date': '2026-10-06'}, format='json'
+        skip_url, {**lesson, 'date': '2026-10-06'}, format='json'
+    ).status_code == 400
+    # No lesson named → 400
+    assert management_client.post(
+        skip_url, {'date': lesson['date']}, format='json'
     ).status_code == 400
     # Garbage date → 400
     assert management_client.post(
         skip_url, {'date': 'next tuesday'}, format='json'
     ).status_code == 400
 
-    management_client.post(skip_url, {'date': '2026-10-05'}, format='json')
-    response = management_client.post(restore_url, {'date': '2026-10-05'}, format='json')
+    management_client.post(skip_url, lesson, format='json')
+    response = management_client.post(restore_url, lesson, format='json')
     assert response.status_code == 200
     assert response.data['excluded_dates'] == []
     assert response.data['amount'] == '240.00'
 
     # Restoring a date that isn't skipped → 400
     assert management_client.post(
-        restore_url, {'date': '2026-10-05'}, format='json'
+        restore_url, lesson, format='json'
     ).status_code == 400
 
     # Non-draft guard
     PreBillingInvoice.objects.filter(pk=invoice.pk).update(status='sent')
     assert management_client.post(
-        skip_url, {'date': '2026-10-05'}, format='json'
+        skip_url, lesson, format='json'
     ).status_code == 400
 
 
@@ -493,7 +522,8 @@ def test_generate_refresh_preserves_skipped_dates(management_client, school, tea
     invoice = _projected_invoice(school, teacher_user, student, '240.00')
     management_client.post(
         reverse('management_pre_billing_skip_date', kwargs={'invoice_id': invoice.id}),
-        {'date': '2026-10-12'}, format='json',
+        {'date': '2026-10-12', 'lesson_id': _lesson_id(management_client, invoice, '2026-10-12')},
+        format='json',
     )
 
     response = management_client.post(
@@ -503,7 +533,9 @@ def test_generate_refresh_preserves_skipped_dates(management_client, school, tea
     assert response.status_code == 200
     invoice.refresh_from_db()
     assert invoice.amount == Decimal('180.00')
-    assert invoice.excluded_dates == ['2026-10-12']
+    assert invoice.excluded_dates == []  # the locked row is the only record (MAP-400)
+    locked = BatchLessonItem.objects.get(student=student, billing_excluded=True)
+    assert locked.scheduled_date == date(2026, 10, 12)
 
 
 @pytest.mark.django_db

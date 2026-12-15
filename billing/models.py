@@ -1021,6 +1021,15 @@ class BatchLessonItem(models.Model):
     status = models.CharField(max_length=20, choices=Lesson.LESSON_STATUS, default='completed')
     cancellation_reason = models.TextField(blank=True)
 
+    # MAP-400: management left this lesson off the family's invoice (Skip). The
+    # row is 'cancelled' with a reason, and the teacher cannot change it.
+    # db_default: an image from before migration 0093 can still insert rows.
+    billing_excluded = models.BooleanField(
+        default=False,
+        db_default=False,
+        help_text="True when management left this lesson off the family's invoice. Locked for the teacher.",
+    )
+
     # Notes
     teacher_notes = models.TextField(blank=True)
     admin_notes = models.TextField(blank=True, default='')
@@ -1899,10 +1908,9 @@ class PreBillingInvoice(models.Model):
         default=list,
         blank=True,
         help_text=(
-            "ISO dates management skipped on this bill-ahead draft (e.g. a "
-            "family's known absence). Applies only to schedule-projected "
-            "invoices; skipped dates drop out of the projection, amount, "
-            "line items, and email. One-off — does not touch the schedule."
+            "ISO dates skipped on a schedule-projected draft. Not written for "
+            "students on Student Billing since MAP-400: a skipped lesson is a "
+            "BatchLessonItem with billing_excluded."
         ),
     )
     email_sent = models.BooleanField(
@@ -1920,6 +1928,24 @@ class PreBillingInvoice(models.Model):
             "Line items as issued (written at send time, rewritten on lesson "
             "removal). A sent/adjusted/paid invoice displays only this snapshot; "
             "it is never re-projected from current schedules (MAP-186)."
+        ),
+    )
+    issued_excluded_lessons = models.JSONField(
+        null=True,
+        blank=True,
+        help_text=(
+            "Lessons management had skipped when this invoice was issued (MAP-400). "
+            "Written with issued_items; null on invoices issued before that."
+        ),
+    )
+    issued_balance_owing = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text=(
+            "Part of `amount` that was owed from earlier lessons when this invoice "
+            "was issued (MAP-400). Null on invoices issued before that."
         ),
     )
     created_at = models.DateTimeField(auto_now_add=True)

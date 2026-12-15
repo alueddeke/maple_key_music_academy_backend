@@ -16,6 +16,7 @@ from ..serializers import (
     TrialLessonCreateSerializer
 )
 from ..services.bulk_lesson_items import bulk_update_lesson_items
+from ..services.lesson_rows import follow_schedule_duration, release_lock_on_edit
 from ..services.teacher_pay import approved_teacher_pay
 from custom_auth.authentication import release_email, revoke_user_tokens
 from teacher_profiles.instruments import instrument_names
@@ -746,9 +747,11 @@ def recurring_schedule_detail(request, student_id, schedule_id):
                     'error': 'Teacher must be assigned to student'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
+        old_duration = schedule.duration
         serializer = RecurringScheduleSerializer(schedule, data=request.data, partial=True)
         if serializer.is_valid():
             serializer.save()
+            follow_schedule_duration(schedule, old_duration)
             # An edit that narrows the projection (day, time, interval_weeks — MAP-208)
             # must leave open teacher batches too; the teacher batch sync only ever adds.
             reconcile_open_batches_for_student(student, request.user.school)
@@ -1691,7 +1694,9 @@ def management_edit_lesson_notes(request, batch_id, item_id):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-    update_data = {k: v for k, v in request.data.items() if k in allowed_fields}
+    update_data = release_lock_on_edit(
+        lesson_item, {k: v for k, v in request.data.items() if k in allowed_fields}
+    )
     serializer = BatchLessonItemSerializer(lesson_item, data=update_data, partial=True)
     if serializer.is_valid():
         serializer.save()
@@ -1734,6 +1739,8 @@ def management_batch_lesson_items_bulk(request, batch_id):
         request.data,
         fields=['status', 'cancellation_reason', 'teacher_notes', 'admin_notes'],
         allowed_statuses=BULK_ALLOWED_STATUSES,
+        # MAP-400: a status other than cancelled clears the lock on a skipped lesson.
+        prepare=lambda update_data, item: (release_lock_on_edit(item, update_data), {}),
     )
     return Response(body, status=code)
 

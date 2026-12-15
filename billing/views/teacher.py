@@ -13,6 +13,9 @@ from ..serializers import (
 from ..services.invoice_totals import recalculate
 from ..services.rates import resolve_rates
 from ..services.bulk_lesson_items import bulk_update_lesson_items
+from ..services.lesson_rows import (
+    LOCKED_FOR_TEACHER_ERROR, SCHOOL_TZ, LessonLocked, ensure_month_rows, refuse_if_locked,
+)
 from custom_auth.decorators import (
     teacher_required, management_required, teacher_or_management_required
 )
@@ -20,17 +23,17 @@ from notifications.services import notify_exception_marked
 import logging
 import uuid
 from datetime import date
-from zoneinfo import ZoneInfo
 from django.db import transaction
-from django.db.models import Q
 from django.core.exceptions import FieldDoesNotExist
 
 logger = logging.getLogger(__name__)
 
-# The school's calendar date for teacher-facing date rules (MAP-312 owner ruling).
-SCHOOL_TZ = ZoneInfo('America/Toronto')
-
 User = get_user_model()
+
+
+def _locked_response():
+    """MAP-400: the one answer to a teacher write on a lesson management skipped."""
+    return Response({'error': LOCKED_FOR_TEACHER_ERROR}, status=status.HTTP_400_BAD_REQUEST)
 
 
 # INVOICE MANAGEMENT
@@ -464,79 +467,16 @@ def teacher_monthly_batches(request):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # 3. The "Find or Create" logic:
-        # 'batch' = the actual object (the row in the DB).
-        # 'created' = a True/False flag telling us if it's brand new.
-        batch, created = MonthlyInvoiceBatch.objects.get_or_create(
-            teacher=request.user,
-            school=request.user.school,
-            month=month,
-            year=year,
-            defaults={'status': 'draft'} # If creating, set status to 'draft'
-        )
+        # 3. Find or create the month and add the schedules' missing lessons.
+        # Runs on every open, not only the first (MAP-400: the same sync runs
+        # when management generates or opens a family invoice).
+        batch, created = ensure_month_rows(request.user, request.user.school, year, month)
 
-        # 4. Automation: Sync lessons from recurring schedules
-        # IMPORTANT: This now runs EVERY time (not just when created=True)
-        # to ensure new recurring schedules added mid-month appear in existing batches
-
-        # Get all expected lessons from active recurring schedules
-        scheduled_lessons = batch.get_scheduled_lessons_data()
-
-        # Track which students have already been assigned a trial in this loop
-        trial_assigned_students: set = set()
-
-        # For each expected lesson, check if it already exists in the batch
-        for lesson_data in scheduled_lessons:
-            # Check if this lesson already exists (same student, date, time).
-            # A moved item (MAP-263) stands for the slot it came from, not its
-            # new date, so its original slot is never created a second time:
-            # the same key as reconcile_open_batches_for_student.
-            slot_date = lesson_data['scheduled_date']
-            slot_time = lesson_data['start_time']
-            existing_lesson = BatchLessonItem.objects.filter(
-                Q(original_scheduled_date=slot_date, original_start_time=slot_time)
-                | Q(
-                    original_scheduled_date__isnull=True,
-                    scheduled_date=slot_date,
-                    start_time=slot_time,
-                ),
-                batch=batch,
-                student=lesson_data['student'],
-            ).first()
-
-            # Only create if it doesn't already exist (preserves manual edits)
-            if not existing_lesson:
-                item_status = lesson_data['status']
-                student = lesson_data['student']
-
-                # Auto-default trial: only the very first lesson for a student with no
-                # existing Lesson records. One trial per student per batch creation.
-                if student.id not in trial_assigned_students:
-                    prior_lesson_count = Lesson.objects.filter(student=student).count()
-                    prior_batch_item_count = BatchLessonItem.objects.filter(student=student).count()
-                    if prior_lesson_count == 0 and prior_batch_item_count == 0:
-                        item_status = 'trial'
-                        trial_assigned_students.add(student.id)
-
-                BatchLessonItem.objects.create(
-                    batch=batch,
-                    student=student,
-                    scheduled_date=lesson_data['scheduled_date'],
-                    start_time=lesson_data['start_time'],
-                    duration=lesson_data['duration'],
-                    lesson_type=lesson_data['lesson_type'],
-                    teacher_rate=lesson_data['teacher_rate'],
-                    student_rate=lesson_data['student_rate'],
-                    status=item_status,
-                    recurring_schedule=lesson_data['recurring_schedule'],
-                    is_one_off=False
-                )
-
-        # 5. Translation: Now that the batch (and its items) exist in the DB,
+        # 4. Translation: Now that the batch (and its items) exist in the DB,
         # we pass the 'batch' object to the Serializer to turn it into JSON.
         serializer = MonthlyInvoiceBatchSerializer(batch)
 
-        # 6. Final Response: Return the data and the appropriate status code.
+        # 5. Final Response: Return the data and the appropriate status code.
         return Response(
             serializer.data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK
@@ -585,6 +525,10 @@ def batch_detail(request, batch_id):
                 {'error': 'Cannot delete batch that is not in draft status'},
                 status=status.HTTP_400_BAD_REQUEST
             )
+        # Deleting the month would delete the lock, and the next open would
+        # bring the lesson back as billable (MAP-400).
+        if batch.lesson_items.filter(billing_excluded=True).exists():
+            return _locked_response()
         batch.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -695,6 +639,7 @@ def _original_slot_on_first_move(item, validated_data):
 
 @api_view(['PUT', 'DELETE'])
 @teacher_required
+@transaction.atomic
 def batch_lesson_item(request, batch_id, item_id):
     """
     PUT: Update a lesson item while the batch is a draft. Every item accepts
@@ -723,6 +668,10 @@ def batch_lesson_item(request, batch_id, item_id):
             {'error': 'Cannot modify non-draft batch'},
             status=status.HTTP_400_BAD_REQUEST
         )
+    try:
+        refuse_if_locked(item)
+    except LessonLocked:
+        return _locked_response()
 
     if request.method == 'PUT':
         allowed_fields = [
@@ -763,9 +712,13 @@ def batch_lesson_item(request, batch_id, item_id):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-def _teacher_waive_limit(school):
-    """Per-row MAP-101 waive limit for the bulk route, same as batch_lesson_item."""
+def _teacher_row_rules(school):
+    """
+    Per-row rules of the teacher bulk route, same as batch_lesson_item: a lesson
+    management skipped is refused (MAP-400), then the MAP-101 waive limit.
+    """
     def prepare(update_data, item):
+        refuse_if_locked(item)
         update_data, waive_usage, waive_converted = apply_waive_limit(
             update_data, item.student, school, item=item
         )
@@ -797,12 +750,16 @@ def batch_lesson_items_bulk(request, batch_id):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    code, body = bulk_update_lesson_items(
-        batch,
-        request.data,
-        fields=['status', 'cancellation_reason', 'teacher_notes'],
-        prepare=_teacher_waive_limit(request.user.school),
-    )
+    try:
+        code, body = bulk_update_lesson_items(
+            batch,
+            request.data,
+            fields=['status', 'cancellation_reason', 'teacher_notes'],
+            prepare=_teacher_row_rules(request.user.school),
+        )
+    except LessonLocked:
+        # Raised inside the bulk transaction, so nothing was changed.
+        return _locked_response()
     return Response(body, status=code)
 
 
@@ -850,6 +807,9 @@ def teacher_batch_adjustment_item(request, batch_id, item_id):
         item = batch.lesson_items.get(id=item_id)
     except BatchLessonItem.DoesNotExist:
         return Response({'error': 'Lesson item not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    if item.billing_excluded:
+        return _locked_response()
 
     new_status = request.data.get('status')
     today = date.today()

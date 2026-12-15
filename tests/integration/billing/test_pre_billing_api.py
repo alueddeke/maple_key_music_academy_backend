@@ -97,6 +97,18 @@ def _make_confirmed_lesson(student, teacher, school, lesson_date=None):
     )
 
 
+def _make_row(student, teacher, school, lesson_date):
+    """One billable lesson on the teacher's month, created if needed."""
+    batch, _ = MonthlyInvoiceBatch.objects.get_or_create(
+        teacher=teacher, school=school, month=lesson_date.month, year=lesson_date.year,
+    )
+    return BatchLessonItem.objects.create(
+        batch=batch, student=student, scheduled_date=lesson_date, start_time=time(15, 0),
+        duration=Decimal('1.00'), lesson_type='online', teacher_rate=Decimal('45.00'),
+        student_rate=Decimal('60.00'), status='completed', is_one_off=True,
+    )
+
+
 def _make_draft_invoice(student, school, amount=Decimal('120.00')):
     """Create a draft PreBillingInvoice for testing send/void endpoints."""
     return PreBillingInvoice.objects.create(
@@ -163,14 +175,10 @@ def test_generate_drafts(management_client, school, teacher_user, student_with_c
     POST generate endpoint returns 200 with generated/skipped_existing/skipped_no_contact.
     BILL-03: draft generation creates PreBillingInvoice per student with BillableContact.
     """
-    # Target the CURRENT month explicitly so the confirmed-Lesson sourcing path is
-    # exercised. Generate now defaults to NEXT month (Phase 24 D-03/D-07), which would
-    # source from RecurringLessonsSchedule instead.
     today = date.today()
     student, contact = student_with_contact
-    _make_confirmed_lesson(
-        student, teacher_user, school, lesson_date=date(today.year, today.month, 10)
-    )
+    _prior_lesson(student, teacher_user, school)
+    _make_row(student, teacher_user, school, date(today.year, today.month, 10))
 
     # Student without contact — must be skipped
     User.objects.create_user(
@@ -899,9 +907,8 @@ def test_admin_retry_cancel_skips_none_and_done_rows(school, student_with_contac
 # rollover credit into the cycle.
 # ---------------------------------------------------------------------------
 
-# Future period: NEXT calendar month relative to today, so generate exercises
-# the 24-01 RecurringLessonsSchedule-sourcing branch (D-04/D-08) rather than the
-# confirmed-Lesson path.
+# Future period: NEXT calendar month relative to today. Generate creates the
+# teacher's rows for it from the recurring schedules (MAP-400).
 def _next_period():
     today = date.today()
     if today.month == 12:
@@ -958,36 +965,19 @@ def _pay_invoice_into_wallet(student, school, invoice):
     return account
 
 
-def _make_submitted_batch_for_period(teacher, school, student, year, month,
-                                     count, student_rate=Decimal('60.00'),
-                                     teacher_rate=Decimal('45.00'),
-                                     duration=Decimal('1.0')):
+def _prior_lesson(student, teacher, school):
+    """History, so the student's first row is not an automatic free trial."""
+    return _make_confirmed_lesson(student, teacher, school, lesson_date=date(2026, 1, 10))
+
+
+def _submit_generated_batch(teacher, school, year, month):
     """
-    Build a teacher MonthlyInvoiceBatch for the SAME year/month with ``count``
-    completed BatchLessonItems for ``student`` and mark it submitted (ready to
-    approve). Mirrors the batch-create + approve pattern in test_batch_credit.py.
+    The month Generate Drafts created (MAP-400) is the one the teacher submits:
+    the family's draft and the approval read the same rows.
     """
-    batch = MonthlyInvoiceBatch.objects.create(
+    batch = MonthlyInvoiceBatch.objects.get(
         teacher=teacher, school=school, month=month, year=year,
     )
-    for i in range(count):
-        item = BatchLessonItem.objects.create(
-            batch=batch,
-            student=student,
-            scheduled_date=date(year, month, 1 + i),
-            start_time=time(15, 0),
-            duration=duration,
-            lesson_type='online',
-            teacher_rate=teacher_rate,
-            student_rate=student_rate,
-            status='completed',
-        )
-        # BatchLessonItem.save() auto-promotes the FIRST item for a student with
-        # no prior Lesson/BatchLessonItem to status='trial' (zero-charge). These
-        # are delivered, billable lessons, so force status back to 'completed' via
-        # an update that bypasses the adding-time auto-trial branch.
-        if item.status != 'completed':
-            BatchLessonItem.objects.filter(pk=item.pk).update(status='completed')
     batch.status = 'submitted'
     batch.save()
     return batch
@@ -1018,6 +1008,7 @@ def test_bill_ahead_pay_then_approve_no_double_charge(
     The genuine reconciliation at management.py:1710-1737 runs unmodified (D-06).
     """
     student, contact = student_with_contact
+    _prior_lesson(student, teacher_user, school)
     year, month = _next_period()
     student_rate = Decimal('60.00')
 
@@ -1047,7 +1038,7 @@ def test_bill_ahead_pay_then_approve_no_double_charge(
     )
     # No rollover → draft amount equals the projected gross.
     assert invoice.amount == gross
-    # Future-period invoices carry no Lesson rows (intentional, 24-01).
+    # Invoices read from the teacher's rows carry no Lesson rows (MAP-400).
     assert invoice.lessons.count() == 0
 
     # Step 2: parent pays the invoice → wallet funded.
@@ -1056,10 +1047,8 @@ def test_bill_ahead_pay_then_approve_no_double_charge(
     assert account.balance == gross  # paid-in
 
     # Step 3: later, that month's batch (same n lessons delivered) is approved.
-    batch = _make_submitted_batch_for_period(
-        teacher_user, school, student, year, month, count=n,
-        student_rate=student_rate,
-    )
+    batch = _submit_generated_batch(teacher_user, school, year, month)
+    assert batch.lesson_items.filter(student=student).count() == n
     approve_resp = _approve_batch(management_client, batch)
     assert approve_resp.status_code == 200
 
@@ -1098,6 +1087,7 @@ def test_bill_ahead_with_rollover_credit_nets_correctly(
       after drain   = gross − (student_rate × n) = 0
     """
     student, contact = student_with_contact
+    _prior_lesson(student, teacher_user, school)
     year, month = _next_period()
     student_rate = Decimal('60.00')
     rollover = Decimal('30.00')
@@ -1133,10 +1123,8 @@ def test_bill_ahead_with_rollover_credit_nets_correctly(
     assert account.balance == gross
 
     # Step 3: approve the month's batch (n delivered lessons) → drain full gross.
-    batch = _make_submitted_batch_for_period(
-        teacher_user, school, student, year, month, count=n,
-        student_rate=student_rate,
-    )
+    batch = _submit_generated_batch(teacher_user, school, year, month)
+    assert batch.lesson_items.filter(student=student).count() == n
     approve_resp = _approve_batch(management_client, batch)
     assert approve_resp.status_code == 200
 
@@ -1181,13 +1169,14 @@ def test_sent_invoice_detail_is_snapshot_after_schedule_change(
     management_client, school, school_settings, teacher_user, student_with_contact,
 ):
     """
-    Schedule-projected (bill-ahead) invoice: before send the detail follows the
-    schedule; after send it shows the issued line items and nothing else, even
-    when the schedule that produced them changes.
+    Before send the detail follows the teacher's rows (MAP-400); after send it
+    shows the issued line items and nothing else, even when the rows and the
+    schedule that produced them change.
     """
     student, contact = student_with_contact
     contact.helcim_customer_id = 'cust_snapshot_1'
     contact.save()
+    _prior_lesson(student, teacher_user, school)
     year, month = _next_period()
     schedule = _make_active_schedule(student, teacher_user, school, year, month)
 
@@ -1199,9 +1188,10 @@ def test_sent_invoice_detail_is_snapshot_after_schedule_change(
     assert draft_view['is_projected'] is True
     assert len(draft_view['lessons']) == len(schedule.generate_lessons_for_month(year, month))
 
-    # Contrast: a DRAFT re-projects — change the rate, the draft follows.
-    schedule.student_rate = schedule.student_rate + Decimal('5.00')
-    schedule.save(update_fields=['student_rate'])
+    # Contrast: a DRAFT is live — change a row's length, the draft follows.
+    row = BatchLessonItem.objects.filter(student=student).first()
+    row.duration = row.duration * 2
+    row.save(update_fields=['duration'])
     draft_after_change = _detail(management_client, invoice).data
     assert draft_after_change['lessons'] != draft_view['lessons']
 
@@ -1212,8 +1202,10 @@ def test_sent_invoice_detail_is_snapshot_after_schedule_change(
     assert sent_view['lessons'] == draft_after_change['lessons']
     assert sent_view['is_projected'] is True
 
-    # Now the schedule changes again, and is finally deactivated — the sent
+    # Now the row changes again, and the schedule is deactivated — the sent
     # invoice must not move.
+    row.duration = row.duration * 2
+    row.save(update_fields=['duration'])
     schedule.student_rate = schedule.student_rate + Decimal('5.00')
     schedule.day_of_week = (schedule.day_of_week + 1) % 7
     schedule.is_active = False
@@ -1240,6 +1232,7 @@ def test_draft_detail_lists_only_alternate_weeks_for_biweekly_schedule(
     """
     import calendar as _cal
     student, _ = student_with_contact
+    _prior_lesson(student, teacher_user, school)
     year, month = _next_period()
     schedule = _make_active_schedule(student, teacher_user, school, year, month)
     schedule.interval_weeks = 2
@@ -1440,7 +1433,8 @@ def test_generate_drafts_skips_non_active_status(management_client, school, teac
             last_name=value, email=f"contact_{value}@prebilling.test", phone="4165550200",
             street_address="1 Test St", city="Toronto", province="ON", postal_code="M5H 2N2",
         )
-        _make_confirmed_lesson(student, teacher_user, school, lesson_date=date(today.year, today.month, 10))
+        _prior_lesson(student, teacher_user, school)
+        _make_row(student, teacher_user, school, date(today.year, today.month, 10))
         students[value] = student
 
     response = management_client.post(
