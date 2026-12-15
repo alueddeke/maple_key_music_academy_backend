@@ -24,6 +24,14 @@ What every stage creates:
 Stages:
   switch  — everything above, Student Billing Off for all three students,
             no drafts.
+  drafts  — Student Billing On for Ava and Ben. Alex's Monthly Invoice for the
+            billing month exists with every lesson, and Ava and Ben each have a
+            draft read from it ($75.00 a lesson). Nothing is sent. (MAP-400)
+
+--with-unspent-prepayment (stage drafts): Ava also has a paid $150.00 invoice
+for the month before, covering its first two Sundays; the other Sundays are
+skipped. The money is in the wallet and no lesson has been charged yet. Ava's
+draft must still ask for the full month.
 """
 
 import datetime
@@ -51,6 +59,7 @@ from billing.models import (
     StudentInvoice,
     User,
 )
+from billing.services import ledger, lesson_rows
 from billing.services.rates import resolve_rates
 
 TEST_DOMAIN = '@maplekeytest.com'
@@ -62,7 +71,9 @@ TEACHER_EMAIL = f'testteacher{TEST_DOMAIN}'
 TEACHER_2_EMAIL = f'testteacher2{TEST_DOMAIN}'
 DEFAULT_CONTACT_EMAIL = f'family.tester{TEST_DOMAIN}'
 
-STAGES = ('switch',)
+STAGES = ('switch', 'drafts')
+SWITCHED_ON = ('Ava', 'Ben')
+PREPAID_LESSONS = 2
 
 SUNDAY = 6
 LESSON_HOURS = Decimal('0.75')
@@ -179,6 +190,9 @@ class Command(BaseCommand):
         parser.add_argument('--contact-email', default=DEFAULT_CONTACT_EMAIL,
                             help="Pat Tester's email, so invoice emails reach your own inbox "
                                  f'(default {DEFAULT_CONTACT_EMAIL})')
+        parser.add_argument('--with-unspent-prepayment', action='store_true',
+                            help='Stage drafts only: Ava also has a paid $150.00 invoice for the '
+                                 'month before, whose lessons are not charged yet')
         parser.add_argument('--month', type=int, help='Billing month 1-12 (default: next month)')
         parser.add_argument('--year', type=int, help='Billing year (default: next month)')
 
@@ -191,6 +205,9 @@ class Command(BaseCommand):
         if not 1 <= month <= 12:
             raise CommandError('--month must be 1-12.')
         contact_email = options['contact_email'].strip().lower()
+        stage, prepayment = options['stage'], options['with_unspent_prepayment']
+        if prepayment and stage != 'drafts':
+            raise CommandError('--with-unspent-prepayment needs --stage=drafts.')
 
         # School + management login; both are left alone when they exist.
         call_command('ensure_e2e_users', stdout=self.stdout)
@@ -198,9 +215,11 @@ class Command(BaseCommand):
         SchoolSettings.get_settings_for_school(school)
 
         with transaction.atomic():
-            self._seed(school, month, year, contact_email)
+            alex, students = self._seed(school, month, year, contact_email)
+            if stage == 'drafts':
+                self._seed_drafts(school, alex, students, month, year, prepayment)
 
-        self._print_summary(options['stage'], month, year, contact_email)
+        self._print_summary(stage, month, year, contact_email, prepayment)
 
     def _seed(self, school, month, year, contact_email):
         teachers = [
@@ -270,20 +289,75 @@ class Command(BaseCommand):
                 duration=LESSON_HOURS,
                 status='completed',
             )
+        return alex, students
 
-    def _print_summary(self, stage, month, year, contact_email):
+    def _seed_drafts(self, school, alex, students, month, year, prepayment):
+        """Through the same services the app uses, so the rows and amounts are real."""
+        switched_on = [s for s in students if s.first_name in SWITCHED_ON]
+        for student in switched_on:
+            student.student_billing_enabled = True
+            student.save(update_fields=['student_billing_enabled'])
+        if prepayment:
+            self._seed_unspent_prepayment(
+                school, alex, switched_on[0], *_prev_month(year, month),
+            )
+        for student in switched_on:
+            lesson_rows.refresh_draft(student, school, datetime.date(year, month, 1))
+
+    def _seed_unspent_prepayment(self, school, alex, student, year, month):
+        lesson_rows.ensure_month_rows(alex, school, year, month)
+        period_start = datetime.date(year, month, 1)
+        invoice, _ = lesson_rows.refresh_draft(student, school, period_start)
+        rows = lesson_rows.billable_rows(student, school, year, month)
+        for row in rows[PREPAID_LESSONS:]:
+            lesson_rows.skip_lesson(invoice, row.id, row.scheduled_date)
+
+        # What a send and a payment leave behind, without calling Helcim.
+        rows = lesson_rows.billable_rows(student, school, year, month)
+        invoice.amount = lesson_rows.amount_due(student, school, period_start, rows).amount
+        invoice.issued_items = [lesson_rows.row_line(row) for row in rows]
+        invoice.issued_excluded_lessons = [
+            lesson_rows.excluded_lesson(row)
+            for row in lesson_rows.excluded_rows(student, school, year, month)
+        ]
+        invoice.issued_balance_owing = Decimal('0.00')
+        invoice.status = 'paid'
+        invoice.send_outcome = 'sent'
+        invoice.save()
+        account, _ = StudentCreditAccount.objects.get_or_create(student=student, school=school)
+        ledger.post(
+            account, type='pre_billing_payment', amount=invoice.amount, source_invoice=invoice,
+        )
+
+    def _print_summary(self, stage, month, year, contact_email, prepayment):
         out = self.stdout.write
         out('')
         out(self.style.SUCCESS(f'Test family ready — stage: {stage}'))
         out(f'  Billing month: {year}-{month:02d}')
         out(f'  Parent Pat Tester: {contact_email}')
-        out('  Students: Ava Tester, Ben Tester (Student Billing Off), '
+        switch = 'On' if stage == 'drafts' else 'Off'
+        out(f'  Students: Ava Tester, Ben Tester (Student Billing {switch}), '
             'Hank Handbilled (always Off)')
+        if stage == 'drafts':
+            drafts = PreBillingInvoice.objects.filter(
+                student__email__endswith=TEST_DOMAIN, status='draft',
+                period_start=datetime.date(year, month, 1),
+            ).select_related('student').order_by('student__first_name')
+            for draft in drafts:
+                out(f'  Draft: {draft.student.get_full_name()} ${draft.amount}')
+        if prepayment:
+            paid_year, paid_month = _prev_month(year, month)
+            paid = PreBillingInvoice.objects.get(
+                student__email=STUDENTS[0]['email'], status='paid',
+            )
+            out(f'  Ava also paid ${paid.amount} for {paid_year}-{paid_month:02d}; '
+                'those lessons are not charged yet')
         out('')
         out(f'  Logins ({FRONTEND_URL}, password for all: {PASSWORD})')
         out(f'    Management:              {MANAGER_EMAIL}')
         out(f'    Teacher (Alex Rivera):   {TEACHER_EMAIL}')
         out(f'    Teacher 2 (Jordan Blake): {TEACHER_2_EMAIL}')
         out('')
-        out(f'  Open first: {FRONTEND_URL}/management/students')
+        first_page = 'pre-billing' if stage == 'drafts' else 'students'
+        out(f'  Open first: {FRONTEND_URL}/management/{first_page}')
         out(f'  Reset: run the same command again. Remove: teardown_billing_test')
