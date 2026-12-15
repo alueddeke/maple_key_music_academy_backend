@@ -1988,6 +1988,11 @@ def management_approve_batch(request, batch_id):
             )
 
             for student in all_students:
+                # MAP-399: Student Billing off = billed by hand. No wallet row is
+                # read, created or posted and the account is never flagged; the
+                # Lesson rows, StudentInvoice and teacher pay above are unchanged.
+                if not student.student_billing_enabled:
+                    continue
                 try:
                     account = StudentCreditAccount.objects.select_for_update().get(
                         student=student, school=batch.school
@@ -2008,7 +2013,8 @@ def management_approve_batch(request, batch_id):
                         student=student, school=batch.school
                     )
 
-                # MAP-186: completed and forfeited items are charged alike, per item.
+                # MAP-186: completed and forfeited items are charged alike, per item
+                # (students on Student Billing only — MAP-399 skip above).
                 # charge = min(balance, amount) posts lesson_charge; any uncovered
                 # remainder posts an informational shortfall and flags the account.
                 # Never clamps silently. The forfeited no-show record is written at
