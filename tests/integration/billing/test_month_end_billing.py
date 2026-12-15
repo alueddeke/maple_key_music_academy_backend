@@ -32,8 +32,10 @@ from billing.models import (
     StudentCreditAccount,
     CreditTransaction,
     BillableContact,
+    PreBillingInvoice,
     StudentInvoice,
 )
+from billing.services import ledger
 
 User = get_user_model()
 
@@ -92,8 +94,9 @@ def _make_item(batch, student, scheduled_date=None, status='completed',
 def _make_student_invoice(batch, student, school, items):
     """Create the approval-time StudentInvoice containing `items` (the charged set).
 
-    Membership in StudentInvoice.lesson_items is what marks an item as charged at
-    approval — generation only writes waived_rollover credits for member items.
+    Also posts the lesson_charge approval writes for each item (MAP-399: a refund
+    returns what that row took). The family pays exactly the charges first, so the
+    wallet ends where it started.
     """
     si = StudentInvoice.objects.create(
         batch=batch,
@@ -111,6 +114,19 @@ def _make_student_invoice(batch, student, school, items):
     si.lesson_items.set(items)
     si.amount = si.calculate_amount()
     si.save(update_fields=['amount'])
+    account, _ = StudentCreditAccount.objects.get_or_create(
+        student=student, school=school, defaults={'balance': Decimal('0.00')},
+    )
+    charges = [(item, item.student_rate * item.duration) for item in items]
+    paid = sum((amount for _, amount in charges), Decimal('0.00'))
+    payment = PreBillingInvoice.objects.create(
+        student=student, school=school, status='paid', amount=paid,
+        period_start=date(batch.year, batch.month, 1),
+        period_end=date(batch.year, batch.month, 28),
+    )
+    ledger.post(account, type='pre_billing_payment', amount=paid, source_invoice=payment)
+    for item, amount in charges:
+        ledger.post(account, type='lesson_charge', amount=amount, source_batch_item=item)
     return si
 
 

@@ -71,7 +71,7 @@ def _client(user):
 def _student(school, email, **extra):
     return User.objects.create_user(
         email=email, password='testpass123', user_type='student',
-        first_name='Audit', last_name='Student', school=school, is_approved=True, **extra,
+        first_name='Audit', last_name='Student', school=school, is_approved=True, student_billing_enabled=True, **extra,
     )
 
 

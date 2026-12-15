@@ -267,7 +267,16 @@ class User(AbstractUser):
             "generated. Soft delete stays is_active."
         ),
     )
-    
+    # Student Billing switch (MAP-399). Students only. Off = the office bills
+    # the family by hand: no draft, no send, no wallet rows at approval.
+    student_billing_enabled = models.BooleanField(
+        default=False,
+        help_text=(
+            "Student Billing on/off (students only). Off: Generate Drafts, "
+            "Send All and approval-time wallet charges skip this student."
+        ),
+    )
+
     # Status fields
     is_approved = models.BooleanField(default=False, help_text="Management approval for teachers/students")
     is_active = models.BooleanField(default=True, help_text="Soft delete flag - False means user is deleted")

@@ -132,7 +132,10 @@ def student_user(school, teacher_user, db):
         first_name="Test",
         last_name="Student",
         school=school,
-        is_approved=True
+        is_approved=True,
+        # MAP-399: the shared student is on Student Billing (the prepaid path
+        # these suites cover); Off is covered in test_student_billing_switch.py.
+        student_billing_enabled=True,
     )
 
     # Create a completed lesson so student is not detected as first-time (trial)

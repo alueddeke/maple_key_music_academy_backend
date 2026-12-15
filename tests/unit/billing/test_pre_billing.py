@@ -32,6 +32,7 @@ def _make_student_with_contact(school):
         last_name="BillingStudent",
         school=school,
         is_approved=True,
+        student_billing_enabled=True,
     )
     contact = BillableContact.objects.create(
         student=student,
@@ -463,6 +464,7 @@ class TestBillAheadGeneration:
             last_name="Student",
             school=school,
             is_approved=True,
+            student_billing_enabled=True,
         )
         BillableContact.objects.create(
             student=student_b, school=school, is_primary=True,

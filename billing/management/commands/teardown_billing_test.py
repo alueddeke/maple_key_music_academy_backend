@@ -4,6 +4,9 @@ Delete all billing test data tagged with @maplekeytest.com.
 Safe to run any time — only touches records owned by @maplekeytest.com users.
 Does NOT touch real teacher/student data.
 
+Covers seed_billing_test and seed_family_test (MAP-399). The School, its
+settings and the management login (ensure_e2e_users) are left in place.
+
 Usage:
     docker compose exec api python manage.py teardown_billing_test
 
@@ -15,6 +18,7 @@ import calendar
 import datetime
 
 from django.core.management.base import BaseCommand
+from django.db.models import Q
 
 from billing.models import (
     User,
@@ -28,6 +32,9 @@ from billing.models import (
     PreBillingInvoice,
     StudentCreditAccount,
     CreditTransaction,
+    InvoiceSendItem,
+    InvoiceSendRun,
+    RecurringLessonsSchedule,
     SchoolMonthlyExpenses,
     SchoolExpenseItem,
 )
@@ -76,7 +83,16 @@ class Command(BaseCommand):
         batch_periods = [(b.month, b.year) for b in batches]
 
         # ---- Count for summary ----
-        lesson_count = Lesson.objects.filter(teacher_id__in=teacher_ids).count()
+        lessons = Lesson.objects.filter(
+            Q(teacher_id__in=teacher_ids) | Q(student_id__in=student_ids)
+        )
+        lesson_count = lessons.count()
+        schedules = RecurringLessonsSchedule.objects.filter(
+            Q(teacher_id__in=teacher_ids) | Q(student_id__in=student_ids)
+        )
+        schedule_count = schedules.count()
+        send_items = InvoiceSendItem.objects.filter(invoice__student_id__in=student_ids)
+        send_item_count = send_items.count()
         batch_lesson_items = BatchLessonItem.objects.filter(batch_id__in=batch_ids).count()
         student_invoice_count = StudentInvoice.objects.filter(batch_id__in=batch_ids).count()
         teacher_invoice_count = Invoice.objects.filter(teacher_id__in=teacher_ids).count()
@@ -120,6 +136,8 @@ class Command(BaseCommand):
         self.stdout.write(f'  {credit_tx_count} credit transactions')
         self.stdout.write(f'  {credit_acct_count} credit accounts')
         self.stdout.write(f'  {contact_count} billable contacts')
+        self.stdout.write(f'  {schedule_count} recurring schedules')
+        self.stdout.write(f'  {send_item_count} send-run items')
         self.stdout.write(f'  {len(expense_periods_to_delete)} monthly expense record(s)')
         self.stdout.write(f'  {len(test_students)} test student(s)')
         self.stdout.write(f'  {len(test_teachers)} test teacher(s)')
@@ -136,7 +154,11 @@ class Command(BaseCommand):
         # 2. Credit accounts
         StudentCreditAccount.objects.filter(student_id__in=student_ids).delete()
 
-        # 3. Pre-billing invoices
+        # 3. Send-run items of test invoices (PROTECT on the invoice), then
+        #    any run left with no items; then the pre-billing invoices
+        run_ids = list(send_items.values_list('run_id', flat=True).distinct())
+        send_items.delete()
+        InvoiceSendRun.objects.filter(id__in=run_ids, items__isnull=True).delete()
         PreBillingInvoice.objects.filter(student_id__in=student_ids).delete()
 
         # 4. Student invoices (M2M lesson_items auto-cleared)
@@ -145,8 +167,8 @@ class Command(BaseCommand):
         # 5. BatchLessonItems (FK to Lesson — clear created_lesson before deleting lessons)
         BatchLessonItem.objects.filter(batch_id__in=batch_ids).update(created_lesson=None)
 
-        # 6. Lessons
-        Lesson.objects.filter(teacher_id__in=teacher_ids).delete()
+        # 6. Lessons (taught by a test teacher or taken by a test student)
+        lessons.delete()
 
         # 7. Teacher Invoices (unlink from batches first to avoid SET_NULL cascading issues)
         MonthlyInvoiceBatch.objects.filter(id__in=batch_ids).update(invoice=None)
@@ -166,7 +188,8 @@ class Command(BaseCommand):
                     school=school, period_start=period_start, period_end=period_end,
                 ).delete()
 
-        # 10. Billable contacts
+        # 10. Recurring schedules, then billable contacts
+        schedules.delete()
         BillableContact.objects.filter(student_id__in=student_ids).delete()
 
         # 11. Students
@@ -180,4 +203,8 @@ class Command(BaseCommand):
         self.stdout.write(
             f'  Seed fresh data with:  '
             f'docker compose exec api python manage.py seed_billing_test --scenario=full'
+        )
+        self.stdout.write(
+            f'  Test family:           '
+            f'docker compose exec api python manage.py seed_family_test --stage=switch'
         )

@@ -78,6 +78,10 @@ class Command(BaseCommand):
         for student in students.select_related('school').order_by('id'):
             if created >= options['limit']:
                 break
+            # MAP-399: Send All only takes drafts of students on Student Billing.
+            if not student.student_billing_enabled:
+                skipped.append((student.get_full_name(), 'Student Billing is off'))
+                continue
             if not BillableContact.objects.filter(student=student, is_primary=True).exists():
                 skipped.append((student.get_full_name(), 'no primary contact'))
                 continue

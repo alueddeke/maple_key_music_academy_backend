@@ -157,6 +157,13 @@ class BillableContactSerializer(ContactNormalizationMixin, ParentFixedOnUpdateMi
                 })
 
         return data
+
+
+STUDENT_BILLING_NO_CONTACT_ERROR = (
+    'Add a primary billing contact before turning Student Billing on.'
+)
+
+
 class UserSerializer(ContactNormalizationMixin, serializers.ModelSerializer):
     phone_number = PhoneField(max_length=15, required=False, allow_blank=True)
     user_type_display = serializers.CharField(source='get_user_type_display', read_only=True)
@@ -175,6 +182,7 @@ class UserSerializer(ContactNormalizationMixin, serializers.ModelSerializer):
             'id', 'email', 'first_name', 'last_name', 'user_type', 'user_type_display',
             'school', 'school_name',
             'phone_number', 'address', 'is_approved', 'is_active', 'status',
+            'student_billing_enabled',
             'bio', 'instruments', 'hourly_rate',
             'assigned_teachers', 'assigned_teachers_data',
             'assigned_students_data',
@@ -203,6 +211,16 @@ class UserSerializer(ContactNormalizationMixin, serializers.ModelSerializer):
                 removed_account_message(value, exclude_pk=exclude_pk)
                 or 'A user with this email already exists'
             )
+        return value
+
+    def validate_student_billing_enabled(self, value):
+        """MAP-399: Student Billing cannot be turned on without a primary
+        billing contact — there would be nobody to invoice."""
+        if value and not (
+            self.instance is not None
+            and self.instance.billable_contacts.filter(is_primary=True).exists()
+        ):
+            raise serializers.ValidationError(STUDENT_BILLING_NO_CONTACT_ERROR)
         return value
 
     @staticmethod
@@ -309,8 +327,11 @@ class TeacherUpdateSerializer(UserSerializer):
         fields = UserSerializer.Meta.fields + [
             'street_address', 'city', 'province', 'postal_code',
         ]
-        # Enrolment status is a student field (MAP-302).
-        read_only_fields = UserSerializer.Meta.read_only_fields + ['status']
+        # Enrolment status (MAP-302) and the Student Billing switch (MAP-399)
+        # are student fields.
+        read_only_fields = UserSerializer.Meta.read_only_fields + [
+            'status', 'student_billing_enabled',
+        ]
 
 
 class LessonSerializer(serializers.ModelSerializer):

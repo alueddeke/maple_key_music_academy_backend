@@ -5,7 +5,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from django.contrib.auth import get_user_model
-from django.db.models import Q
+from django.db.models import Q, Sum
 from django.utils import timezone
 from ..models import Invoice, Lesson, BillableContact, MonthlyInvoiceBatch, BatchLessonItem, BatchRejectionSnapshot, StudentInvoice, RecurringLessonsSchedule, SchoolMonthlyExpenses, PreBillingInvoice, SchoolExpenseItem
 from ..serializers import (
@@ -1421,15 +1421,18 @@ def management_generate_teacher_invoice(request, batch_id):
       1. Creates Invoice(invoice_type='teacher_payment') with total_amount =
          Σ calculate_teacher_payment() over all BatchLessonItems.
       2. Links batch.invoice = invoice (signals batch lock for teacher adjustments, ADJ-07).
-      3. Posts ledger waived_rollover (balance +) per waived item that was CHARGED at
-         approval (D-05 — deferred from approval): refunds the approval-time charge as
-         next-month student credit. Charged-at-approval is determined by membership in a
-         StudentInvoice.lesson_items M2M — an item waived while the batch was still a
-         draft was excluded from the invoice (never charged), so it gets no rollover.
+      3. Posts ledger waived_rollover (balance +) per waived item whose approval took
+         money from the wallet (D-05 — deferred from approval): returns it as next-month
+         student credit. The amount is the sum of the item's lesson_charge rows
+         (MAP-399). A shortfall row moved no money, so it is not refunded. An item with
+         no lesson_charge (empty wallet at approval, waived while the batch was still a
+         draft, or approved with Student Billing off) gets no refund row. The student's
+         current Student Billing switch is not consulted.
          teacher_cancelled items get the same treatment under their own ledger type,
          teacher_cancel_refund (MAP-271), so reports never mix the two.
       4. Posts ledger forfeited (balance-neutral, source_batch_item=item) per forfeited
-         item — the single no-show record (MAP-186). The student was charged at
+         item of a student on Student Billing (MAP-399: none for a hand-billed
+         student) — the single no-show record (MAP-186). The student was charged at
          approval via lesson_charge/shortfall; this row only records WHY the charge
          stands. Dedup is keyed on the batch item, so re-running never writes a second
          row for the same item.
@@ -1503,24 +1506,32 @@ def _generate_teacher_invoice_locked(request, batch_id, ledger, CreditTransactio
     batch.save(update_fields=['invoice'])
 
     # D-05: Write waived_rollover CreditTransactions now (deferred from batch approval).
-    # Only items charged at approval get the refund: the StudentInvoice.lesson_items
-    # M2M is the approval-time record of what was billed. A lesson waived while the
-    # batch was still a draft was excluded from the invoice — crediting it anyway
-    # would gift the parent a free lesson credit (verified live 2026-08-27).
+    # A refund returns only what approval took from the wallet, and the ledger is
+    # the one record of that (MAP-399): the sum of the item's lesson_charge rows.
+    # A shortfall row moved no money, so it is not counted. No lesson_charge —
+    # empty wallet at approval, waived while the batch was a draft, or approved
+    # with Student Billing off — means nothing to refund; crediting it anyway
+    # would gift the parent a free lesson credit (verified live 2026-08-27). The
+    # current switch value is never consulted.
     # MAP-271: a charged lesson the teacher cancelled is refunded the same way,
     # as teacher_cancel_refund.
-    waived_items = list(
-        batch.lesson_items.filter(status='waived', student_invoice__isnull=False)
+    taken_by_item = dict(
+        CreditTransaction.objects.filter(
+            type='lesson_charge', source_batch_item__batch=batch,
+        ).values_list('source_batch_item_id').annotate(taken=Sum('amount'))
     )
-    teacher_cancelled_items = list(
-        batch.lesson_items.filter(status='teacher_cancelled', student_invoice__isnull=False)
-    )
-    refunds = [(item, 'waived_rollover') for item in waived_items] + [
-        (item, 'teacher_cancel_refund') for item in teacher_cancelled_items
+    refunds = [
+        (item, refund_type)
+        for item_status, refund_type in (
+            ('waived', 'waived_rollover'),
+            ('teacher_cancelled', 'teacher_cancel_refund'),
+        )
+        for item in batch.lesson_items.filter(status=item_status)
     ]
+    waived_credits_written = 0
     for item, refund_type in refunds:
-        lesson_rate = item.student_rate * item.duration
-        if lesson_rate > Decimal('0.00'):
+        taken = taken_by_item.get(item.id, Decimal('0.00'))
+        if taken > Decimal('0.00'):
             # get_or_create then re-acquire with select_for_update (REC-02 pattern)
             StudentCreditAccount.objects.get_or_create(
                 student=item.student,
@@ -1533,15 +1544,20 @@ def _generate_teacher_invoice_locked(request, batch_id, ledger, CreditTransactio
             ledger.post(
                 account,
                 type=refund_type,
-                amount=lesson_rate,
+                amount=taken,
                 source_batch_item=item,
             )
+            if refund_type == 'waived_rollover':
+                waived_credits_written += 1
 
     # Forfeited no-show records (MAP-186): balance-neutral ledger rows, one per
     # forfeited item, keyed on the item. The charge itself was posted at
-    # approval (lesson_charge/shortfall).
+    # approval (lesson_charge/shortfall). MAP-399: a student with Student
+    # Billing off is billed by hand and gets no Credits record at all.
     forfeited_credits_written = 0
-    for item in batch.lesson_items.filter(status='forfeited'):
+    for item in batch.lesson_items.filter(
+        status='forfeited', student__student_billing_enabled=True,
+    ):
         charge = item.student_rate * item.duration
         if charge <= Decimal('0.00'):
             continue
@@ -1571,7 +1587,7 @@ def _generate_teacher_invoice_locked(request, batch_id, ledger, CreditTransactio
         'invoice_number': invoice.invoice_number,
         # 2dp as stored: Postgres numeric(10,2) rounds half away from zero.
         'total_amount': str(invoice.total_amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
-        'waived_credits_written': len(waived_items),
+        'waived_credits_written': waived_credits_written,
         'forfeited_credits_written': forfeited_credits_written,
     })
 
@@ -1988,6 +2004,11 @@ def management_approve_batch(request, batch_id):
             )
 
             for student in all_students:
+                # MAP-399: Student Billing off = billed by hand. No wallet row is
+                # read, created or posted and the account is never flagged; the
+                # Lesson rows, StudentInvoice and teacher pay above are unchanged.
+                if not student.student_billing_enabled:
+                    continue
                 try:
                     account = StudentCreditAccount.objects.select_for_update().get(
                         student=student, school=batch.school
@@ -2008,7 +2029,8 @@ def management_approve_batch(request, batch_id):
                         student=student, school=batch.school
                     )
 
-                # MAP-186: completed and forfeited items are charged alike, per item.
+                # MAP-186: completed and forfeited items are charged alike, per item
+                # (students on Student Billing only — MAP-399 skip above).
                 # charge = min(balance, amount) posts lesson_charge; any uncovered
                 # remainder posts an informational shortfall and flags the account.
                 # Never clamps silently. The forfeited no-show record is written at
