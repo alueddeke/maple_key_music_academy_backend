@@ -32,6 +32,7 @@ from billing.models import (
     PreBillingInvoice,
     StudentCreditAccount,
     CreditTransaction,
+    HelcimWebhookEvent,
     InvoiceSendItem,
     InvoiceSendRun,
     RecurringLessonsSchedule,
@@ -148,8 +149,17 @@ class Command(BaseCommand):
 
         # ---- Delete in dependency order ----
 
-        # 1. Credit transactions
+        # 1. Credit transactions, then the payment events on test invoice
+        #    numbers (seed_family_test --pay, or a test-account payment).
+        #    Every number our sends use starts MK{invoice pk}-.
         CreditTransaction.objects.filter(account__student_id__in=student_ids).delete()
+        test_invoice_ids = list(PreBillingInvoice.objects.filter(
+            student_id__in=student_ids,
+        ).values_list('id', flat=True))
+        if test_invoice_ids:
+            HelcimWebhookEvent.objects.filter(
+                invoice_id__regex=r'^MK(' + '|'.join(map(str, test_invoice_ids)) + r')-',
+            ).delete()
 
         # 2. Credit accounts
         StudentCreditAccount.objects.filter(student_id__in=student_ids).delete()

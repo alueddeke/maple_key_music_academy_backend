@@ -1,16 +1,19 @@
 """
-MAP-399, MAP-400 — seed_family_test (stages ``switch`` and ``drafts``) and its teardown.
+MAP-399, MAP-400, MAP-391 — seed_family_test (stages ``switch``, ``drafts`` and
+``sent``, flag ``--pay``) and its teardown.
 
 The seed is the owner's one-command setup for every billing-redesign ticket,
 so it must give the same family on every run and be fully removable.
 """
 from decimal import Decimal
 from io import StringIO
+from unittest.mock import MagicMock, patch
 
 import pytest
 from django.core.management import call_command
 
 from django.core.management.base import CommandError
+from django.test import override_settings
 from django.urls import reverse
 from rest_framework.test import APIClient
 
@@ -18,6 +21,7 @@ from billing.models import (
     BatchLessonItem,
     BillableContact,
     CreditTransaction,
+    HelcimWebhookEvent,
     Lesson,
     MonthlyInvoiceBatch,
     PreBillingInvoice,
@@ -130,11 +134,86 @@ def test_seed_family_prepayment_flag_needs_the_drafts_stage():
         _seed('--with-unspent-prepayment')
 
 
+@pytest.fixture
+def helcim():
+    """Helcim and the email mocked at the send service: the seed never reaches the network here."""
+    client = MagicMock()
+    client.create_customer.return_value = {'id': 5150}
+    client.create_invoice.side_effect = lambda **kw: {
+        'invoiceId': kw['invoice_number'], 'invoiceNumber': kw['invoice_number'],
+        'token': f"tok-{kw['invoice_number']}",
+    }
+    with patch('billing.services.invoice_sending.HelcimClient', return_value=client), \
+            patch('billing.services.invoice_sending.PreBillingEmailService.send_payment_request',
+                  return_value=(True, '')):
+        yield client
+
+
+def test_seed_family_sent_stage(helcim):
+    output = _seed(stage='sent')
+
+    sent = PreBillingInvoice.objects.filter(status='sent').order_by('student__first_name')
+    assert [i.student.first_name for i in sent] == ['Ava', 'Ben']
+    assert helcim.create_invoice.call_count == 2
+    for invoice in sent:
+        rows = list(BatchLessonItem.objects.filter(
+            student=invoice.student,
+            scheduled_date__year=invoice.period_start.year,
+            scheduled_date__month=invoice.period_start.month,
+        ).order_by('scheduled_date'))
+        # First Sunday skipped, the rest issued and asked for.
+        assert rows[0].billing_excluded
+        assert [line['id'] for line in invoice.issued_items] == [r.pk for r in rows[1:]]
+        assert invoice.amount == LESSON_PRICE * (len(rows) - 1)
+        assert invoice.helcim_invoice_number in output
+    # Idempotent: a second run resets and sends again.
+    _seed(stage='sent')
+    assert PreBillingInvoice.objects.filter(status='sent').count() == 2
+
+
+@override_settings(HELCIM_API_TOKEN='')
+def test_seed_family_sent_stage_needs_helcim_credentials(helcim):
+    _seed(stage='drafts')
+    before = _counts()
+
+    with pytest.raises(CommandError, match='Helcim'):
+        _seed(stage='sent')
+
+    assert _counts() == before
+    helcim.create_invoice.assert_not_called()
+
+
+def test_seed_pay_flag_posts_the_same_ledger_rows_as_a_payment(helcim):
+    _seed('--pay', stage='sent')
+
+    invoices = PreBillingInvoice.objects.filter(student__first_name__in=('Ava', 'Ben'))
+    assert {i.status for i in invoices} == {'paid'}
+    for invoice in invoices:
+        event = HelcimWebhookEvent.objects.get(invoice_id=invoice.helcim_invoice_number)
+        assert event.processing_status == 'credited'
+        # The ledger row a card payment writes: one payment credit, tied to the event.
+        payment = CreditTransaction.objects.get(account__student=invoice.student)
+        assert (payment.type, payment.amount, payment.source_event) == (
+            'pre_billing_payment', invoice.amount, event,
+        )
+        assert invoice.student.credit_accounts.get().balance == invoice.amount
+        assert invoice.paid_via == 'card'
+    # A second run resets the events with the invoices.
+    _seed('--pay', stage='sent')
+    assert HelcimWebhookEvent.objects.count() == 2
+
+
+def test_seed_pay_flag_needs_the_sent_stage():
+    with pytest.raises(CommandError):
+        _seed('--pay', stage='drafts')
+
+
 @pytest.mark.parametrize('args, stage', [
     ((), 'switch'),
     (('--with-unspent-prepayment',), 'drafts'),
+    (('--pay',), 'sent'),
 ])
-def test_teardown_removes_seed_family(args, stage):
+def test_teardown_removes_seed_family(helcim, args, stage):
     _seed(*args, stage=stage)
 
     call_command('teardown_billing_test', stdout=StringIO())
@@ -146,6 +225,7 @@ def test_teardown_removes_seed_family(args, stage):
     assert not PreBillingInvoice.objects.exists()
     assert not MonthlyInvoiceBatch.objects.exists()
     assert not CreditTransaction.objects.exists()
+    assert not HelcimWebhookEvent.objects.exists()
     # The school and the management login are the bootstrap, not the family.
     assert School.objects.count() == 1
     assert User.objects.filter(user_type='management').count() == 1

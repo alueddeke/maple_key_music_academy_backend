@@ -193,11 +193,15 @@ def _process(event):
                 return locked
             event = locked
 
-            # A number an adjustment superseded (MAP-184) is never credited,
-            # whether or not the void succeeded — the parent paid a cancelled
-            # invoice and someone has to look. Terminal, so the retry
-            # scheduler never picks it up again.
+            # A number an adjustment (MAP-184) or a recall (MAP-391) superseded
+            # is never credited, whether or not the void succeeded — the parent
+            # paid a cancelled invoice and someone has to look. Terminal, so the
+            # retry scheduler never picks it up again. The history table keeps
+            # every number ever superseded, so an invoice recalled twice still
+            # flags a payment on its first number.
             if PreBillingInvoice.objects.filter(
+                previous_helcim_invoice_number=event.invoice_id
+            ).exists() or PreBillingInvoice.history.filter(
                 previous_helcim_invoice_number=event.invoice_id
             ).exists():
                 return _finalize(

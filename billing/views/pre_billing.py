@@ -9,6 +9,7 @@ Endpoints:
   GET  /api/billing/management/pre-billing/<invoice_id>/      → management_pre_billing_detail
   POST /api/billing/management/pre-billing/<invoice_id>/send/ → management_pre_billing_send
   POST /api/billing/management/pre-billing/send-all/          → management_pre_billing_send_all
+  POST /api/billing/management/pre-billing/<invoice_id>/recall/ → management_pre_billing_recall
 
 Architectural constraint (STATE.md hard rule, T-19-03-06):
   All HelcimClient HTTP calls MUST be placed OUTSIDE any transaction.atomic() block.
@@ -32,6 +33,7 @@ from custom_auth.decorators import management_required
 from ..models import (
     PreBillingInvoice,
     BillableContact,
+    HelcimWebhookEvent,
     Lesson,
     StudentCreditAccount,
 )
@@ -792,6 +794,114 @@ def management_pre_billing_resend_email(request, invoice_id):
             status=status.HTTP_502_BAD_GATEWAY,
         )
     return Response(_serialize_invoice(invoice))
+
+
+RECALL_REFUSED_ERROR = 'Only a sent, unpaid invoice can be recalled.'
+RECALL_EARLIER_CANCEL_ERROR = (
+    'Cancel the earlier invoice first (Retry cancel in admin), then recall.'
+)
+RECALL_RACE_ERROR = (
+    'This invoice was paid while it was being recalled. '
+    'Nothing was changed here; check the payment in admin.'
+)
+RECALL_PAYMENT_WARNING = (
+    'A payment was already received on the recalled invoice {number}. '
+    'Check it in admin before sending the corrected invoice.'
+)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@management_required
+def management_pre_billing_recall(request, invoice_id):
+    """
+    POST /api/billing/management/pre-billing/<invoice_id>/recall/
+
+    Take a sent, unpaid invoice back to draft (MAP-391):
+
+    1. Validate: school-scoped, status sent/adjusted, and no earlier Helcim
+       invoice left uncancelled by a lesson removal. No remote call before.
+    2. OUTSIDE any transaction: cancel the Helcim invoice by id. Refused or
+       timed out → 502, nothing changed. A second Recall sends the same
+       cancel again.
+    3. One atomic write under the row lock, after re-checking that nothing
+       moved since step 1 (a payment or a second recall) → otherwise 409.
+       The old number goes to previous_helcim_invoice_number, so a payment
+       on the old link is never credited. send_attempt_id is cleared so the
+       next send creates a new number instead of adopting the cancelled one.
+       Lesson rows are not touched.
+    """
+    try:
+        invoice = PreBillingInvoice.objects.select_related('student', 'school').get(
+            id=invoice_id, school=request.user.school,
+        )
+    except PreBillingInvoice.DoesNotExist:
+        return Response({'error': 'Invoice not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    if invoice.status not in ('sent', 'adjusted'):
+        return Response({'error': RECALL_REFUSED_ERROR}, status=status.HTTP_400_BAD_REQUEST)
+    if invoice.cancel_outcome in ('pending', 'failed'):
+        return Response(
+            {'error': RECALL_EARLIER_CANCEL_ERROR}, status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    helcim_id = invoice.helcim_invoice_id
+    number = invoice.helcim_invoice_number
+    try:
+        HelcimClient(school=invoice.school).cancel_invoice(helcim_id)
+    except HelcimAPIError as e:
+        logger.error('Recall: cancel_invoice failed for invoice %s (helcim_id=%s): %s',
+                     invoice.id, helcim_id, e)
+        return Response(
+            {'error': f'Helcim could not cancel invoice {number}: {e}'},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
+
+    with transaction.atomic():
+        invoice = (
+            PreBillingInvoice.objects
+            .select_for_update(of=('self',)).select_related('student', 'school')
+            .get(pk=invoice.pk)
+        )
+        if (
+            invoice.status not in ('sent', 'adjusted')
+            or invoice.helcim_invoice_number != number
+        ):
+            logger.error(
+                'Recall: invoice %s changed after Helcim cancelled %s (status now %s); not written',
+                invoice.id, number, invoice.status,
+            )
+            return Response({'error': RECALL_RACE_ERROR}, status=status.HTTP_409_CONFLICT)
+
+        invoice.previous_helcim_invoice_id = helcim_id
+        invoice.previous_helcim_invoice_number = number
+        invoice.helcim_invoice_id = ''
+        invoice.helcim_invoice_number = ''
+        invoice.payment_token = ''
+        invoice.issued_items = None
+        invoice.issued_excluded_lessons = None
+        invoice.issued_balance_owing = None
+        invoice.status = 'draft'
+        invoice.send_outcome = 'none'
+        invoice.send_attempt_id = None
+        invoice.cancel_outcome = 'done'
+        invoice.revision += 1
+        invoice.email_sent = False
+        if lesson_rows.reads_rows(invoice):
+            # The draft reads its lines from the rows; store the amount they
+            # give, so the list and the detail agree (as _toggle_lesson does).
+            invoice.amount = lesson_rows.amount_due(
+                invoice.student, invoice.school, invoice.period_start,
+            ).amount
+        invoice.save()
+        paid_on_old_link = HelcimWebhookEvent.objects.filter(invoice_id=number).exists()
+
+    logger.info('Invoice %s recalled by user=%s: %s cancelled, revision %s',
+                invoice.id, request.user.id, number, invoice.revision)
+    body = _serialize_invoice(invoice)
+    if paid_on_old_link:
+        body['warning'] = RECALL_PAYMENT_WARNING.format(number=number)
+    return Response(body)
 
 
 def _toggle_lesson(request, invoice, lesson_date, skip):

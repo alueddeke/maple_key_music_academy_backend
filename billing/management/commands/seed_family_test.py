@@ -28,6 +28,14 @@ Stages:
             billing month exists with every lesson, and Ava and Ben each have a
             draft read from it ($75.00 a lesson). Nothing is sent. (MAP-400)
 
+  sent    — stage drafts, the first Sunday skipped for Ava and Ben, then both
+            invoices sent through the normal send: a real invoice on the Helcim
+            TEST account and an email to the contact. Stops when no Helcim
+            token is configured. (MAP-391)
+
+--pay (stage sent): marks the sent invoices paid through the same webhook
+processing a Helcim payment goes through. No Helcim call, no tunnel.
+
 --with-unspent-prepayment (stage drafts): Ava also has a paid $150.00 invoice
 for the month before, covering its first two Sundays; the other Sundays are
 skipped. The money is in the wallet and no lesson has been charged yet. Ava's
@@ -46,6 +54,7 @@ from billing.models import (
     BatchLessonItem,
     BillableContact,
     CreditTransaction,
+    HelcimWebhookEvent,
     Invoice,
     InvoiceSendItem,
     InvoiceSendRun,
@@ -59,7 +68,11 @@ from billing.models import (
     StudentInvoice,
     User,
 )
+from django.conf import settings
+
 from billing.services import ledger, lesson_rows
+from billing.services.invoice_sending import send_single_invoice
+from billing.services.webhook_processing import process_webhook_event
 from billing.services.rates import resolve_rates
 
 TEST_DOMAIN = '@maplekeytest.com'
@@ -71,7 +84,7 @@ TEACHER_EMAIL = f'testteacher{TEST_DOMAIN}'
 TEACHER_2_EMAIL = f'testteacher2{TEST_DOMAIN}'
 DEFAULT_CONTACT_EMAIL = f'family.tester{TEST_DOMAIN}'
 
-STAGES = ('switch', 'drafts')
+STAGES = ('switch', 'drafts', 'sent')
 SWITCHED_ON = ('Ava', 'Ben')
 PREPAID_LESSONS = 2
 
@@ -154,6 +167,12 @@ def _reset_family_records(students, teachers):
     InvoiceSendRun.objects.filter(id__in=run_ids, items__isnull=True).delete()
 
     CreditTransaction.objects.filter(account__student_id__in=student_ids).delete()
+    if invoice_ids:
+        # Payment events on the family's numbers (--pay); every number our
+        # sends use starts MK{invoice pk}-.
+        HelcimWebhookEvent.objects.filter(
+            invoice_id__regex=r'^MK(' + '|'.join(map(str, invoice_ids)) + r')-',
+        ).delete()
     StudentCreditAccount.objects.filter(student_id__in=student_ids).delete()
     PreBillingInvoice.objects.filter(id__in=invoice_ids).delete()
 
@@ -193,6 +212,9 @@ class Command(BaseCommand):
         parser.add_argument('--with-unspent-prepayment', action='store_true',
                             help='Stage drafts only: Ava also has a paid $150.00 invoice for the '
                                  'month before, whose lessons are not charged yet')
+        parser.add_argument('--pay', action='store_true',
+                            help='Stage sent only: mark the sent invoices paid, with the '
+                                 'ledger writes a Helcim payment makes')
         parser.add_argument('--month', type=int, help='Billing month 1-12 (default: next month)')
         parser.add_argument('--year', type=int, help='Billing year (default: next month)')
 
@@ -208,16 +230,31 @@ class Command(BaseCommand):
         stage, prepayment = options['stage'], options['with_unspent_prepayment']
         if prepayment and stage != 'drafts':
             raise CommandError('--with-unspent-prepayment needs --stage=drafts.')
+        pay = options['pay']
+        if pay and stage != 'sent':
+            raise CommandError('--pay needs --stage=sent.')
 
         # School + management login; both are left alone when they exist.
         call_command('ensure_e2e_users', stdout=self.stdout)
         school = School.objects.first()
         SchoolSettings.get_settings_for_school(school)
+        if stage == 'sent' and not (school.helcim_api_token or settings.HELCIM_API_TOKEN):
+            raise CommandError(
+                'Stage sent sends real invoices: set the Helcim TEST account token '
+                '(HELCIM_API_TOKEN) first. Nothing was changed.'
+            )
 
         with transaction.atomic():
             alex, students = self._seed(school, month, year, contact_email)
-            if stage == 'drafts':
+            if stage in ('drafts', 'sent'):
                 self._seed_drafts(school, alex, students, month, year, prepayment)
+            if stage == 'sent':
+                self._skip_first_sunday(school, students, month, year)
+        # Helcim and the email are outside the seed's transaction.
+        if stage == 'sent':
+            self._send_drafts(school, month, year)
+        if pay:
+            self._pay_sent(school, month, year)
 
         self._print_summary(stage, month, year, contact_email, prepayment)
 
@@ -304,6 +341,37 @@ class Command(BaseCommand):
         for student in switched_on:
             lesson_rows.refresh_draft(student, school, datetime.date(year, month, 1))
 
+    def _family_invoices(self, month, year, status):
+        return PreBillingInvoice.objects.filter(
+            student__email__endswith=TEST_DOMAIN, status=status,
+            period_start=datetime.date(year, month, 1),
+        ).select_related('student', 'school').order_by('student__first_name')
+
+    def _skip_first_sunday(self, school, students, month, year):
+        period_start = datetime.date(year, month, 1)
+        for invoice in self._family_invoices(month, year, 'draft'):
+            first = lesson_rows.billable_rows(invoice.student, school, year, month)[0]
+            lesson_rows.skip_lesson(invoice, first.id, first.scheduled_date)
+            lesson_rows.refresh_draft(invoice.student, school, period_start)
+
+    def _send_drafts(self, school, month, year):
+        for invoice in self._family_invoices(month, year, 'draft'):
+            send_single_invoice(invoice, school)
+
+    def _pay_sent(self, school, month, year):
+        """The event a Helcim card payment leaves, already enriched, through the same processing."""
+        for invoice in self._family_invoices(month, year, 'sent'):
+            event = HelcimWebhookEvent.objects.create(
+                school=school,
+                helcim_transaction_id=f'seed-pay-{invoice.helcim_invoice_number}',
+                raw_payload={'type': 'cardTransaction', 'seed_family_test': True},
+                invoice_id=invoice.helcim_invoice_number,
+                amount=invoice.amount,
+                transaction_status='APPROVED',
+                transaction_type='purchase',
+            )
+            process_webhook_event(event)
+
     def _seed_unspent_prepayment(self, school, alex, student, year, month):
         lesson_rows.ensure_month_rows(alex, school, year, month)
         period_start = datetime.date(year, month, 1)
@@ -335,7 +403,7 @@ class Command(BaseCommand):
         out(self.style.SUCCESS(f'Test family ready — stage: {stage}'))
         out(f'  Billing month: {year}-{month:02d}')
         out(f'  Parent Pat Tester: {contact_email}')
-        switch = 'On' if stage == 'drafts' else 'Off'
+        switch = 'Off' if stage == 'switch' else 'On'
         out(f'  Students: Ava Tester, Ben Tester (Student Billing {switch}), '
             'Hank Handbilled (always Off)')
         if stage == 'drafts':
@@ -345,6 +413,14 @@ class Command(BaseCommand):
             ).select_related('student').order_by('student__first_name')
             for draft in drafts:
                 out(f'  Draft: {draft.student.get_full_name()} ${draft.amount}')
+        if stage == 'sent':
+            sent = PreBillingInvoice.objects.filter(
+                student__email__endswith=TEST_DOMAIN,
+                period_start=datetime.date(year, month, 1),
+            ).select_related('student').order_by('student__first_name')
+            for invoice in sent:
+                out(f'  {invoice.get_status_display()}: {invoice.student.get_full_name()} '
+                    f'${invoice.amount} ({invoice.helcim_invoice_number})')
         if prepayment:
             paid_year, paid_month = _prev_month(year, month)
             paid = PreBillingInvoice.objects.get(
@@ -358,6 +434,6 @@ class Command(BaseCommand):
         out(f'    Teacher (Alex Rivera):   {TEACHER_EMAIL}')
         out(f'    Teacher 2 (Jordan Blake): {TEACHER_2_EMAIL}')
         out('')
-        first_page = 'pre-billing' if stage == 'drafts' else 'students'
+        first_page = 'students' if stage == 'switch' else 'pre-billing'
         out(f'  Open first: {FRONTEND_URL}/management/{first_page}')
         out(f'  Reset: run the same command again. Remove: teardown_billing_test')
