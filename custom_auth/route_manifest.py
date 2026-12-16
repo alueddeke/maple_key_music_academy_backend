@@ -134,6 +134,7 @@ ROUTE_MANIFEST = {
     'management_pre_billing_restore_date': MANAGEMENT_ONLY,
     'management_dashboard_batches': MANAGEMENT_ONLY,
     'management_dashboard_data': MANAGEMENT_ONLY,
+    'management_dashboard_period': MANAGEMENT_ONLY,
     'management_patch_invoice': MANAGEMENT_ONLY,
     'management_upsert_expenses': MANAGEMENT_ONLY,
     'management_expense_items': MANAGEMENT_ONLY,

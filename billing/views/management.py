@@ -5,7 +5,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from django.contrib.auth import get_user_model
-from django.db.models import Q, Sum
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from ..models import Invoice, Lesson, BillableContact, MonthlyInvoiceBatch, BatchLessonItem, BatchRejectionSnapshot, StudentInvoice, RecurringLessonsSchedule, SchoolMonthlyExpenses, PreBillingInvoice, SchoolExpenseItem
 from ..serializers import (
@@ -2324,152 +2324,157 @@ def management_unarchive_batch(request, batch_id):
 # PHASE 21: BILLING DASHBOARD ENDPOINTS (DASH-01 through DASH-04)
 # ============================================================================
 
-def compute_dashboard_summary(batch, school):
+FAMILY_INVOICE_STATUSES = ('sent', 'adjusted', 'paid')
+
+
+def _month_bounds(year, month):
+    """First and last day of (year, month)."""
+    return date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
+
+
+def _period_entry(year, month, batch_id):
+    """One month of the period selector; also the `period` of the data body."""
+    period_start, period_end = _month_bounds(year, month)
+    return {
+        'batch_id': batch_id,
+        'period_start': period_start.isoformat(),
+        'period_end': period_end.isoformat(),
+        'label': period_start.strftime('%B %Y'),
+        'has_approved_batch': batch_id is not None,
+    }
+
+
+def _money(value):
+    return str(Decimal(value).quantize(Decimal('0.01')))
+
+
+def compute_dashboard_summary(school, year, month):
     """
-    Compute the three summary card values for a given batch's (year, month) period.
+    Summary card values for one (year, month) of a school.
 
-    Aggregates across ALL approved batches for the same school + year + month
-    (Pitfall #2: one batch per teacher, not one per period).
+    Aggregates across ALL approved batches of the month (one per teacher).
+    A month with no approved batch sends 0.00 for the income and pay keys;
+    the frontend hides the profit cards for it (MAP-397).
 
-    Returns dict with string representations of Decimal values:
-      income_pre_expenses  – sum(StudentInvoice.amount) for the period
-      expenses_amount      – sum(SchoolExpenseItem.amount) for the period (0.00 if none)
+    Returns dict with 2dp string values:
+      income_pre_expenses   – sum(StudentInvoice.amount) of the approved batches
+      expenses_amount       – sum(SchoolExpenseItem.amount) for the month
       income_after_expenses – income_pre_expenses - expenses_amount
-      income_after_payroll  – income_after_expenses - total_teacher_pay
+      income_after_payroll  – income_after_expenses - teacher_pay_total
       teacher_pay_total     – pay for every approved batch (invoice total when
                               generated, else Σ calculate_teacher_payment()) (MAP-314)
       teacher_pay_pending   – the part of teacher_pay_total with no payroll invoice yet
+      invoiced_to_families  – sum(PreBillingInvoice.amount) of the month's
+                              sent / adjusted / paid family invoices (MAP-397)
+      paid_so_far           – the same sum over the paid ones (MAP-397)
     """
-    period_start = date(batch.year, batch.month, 1)
-    period_end = date(batch.year, batch.month, calendar.monthrange(batch.year, batch.month)[1])
+    period_start, period_end = _month_bounds(year, month)
 
-    # All approved batches for this school + period (one per teacher)
-    period_batches = MonthlyInvoiceBatch.objects.filter(
-        status='approved',
+    income_pre_expenses = StudentInvoice.objects.filter(
         school=school,
-        year=batch.year,
-        month=batch.month,
-    ).select_related('invoice', 'teacher')
+        batch__status='approved',
+        batch__school=school,
+        batch__year=year,
+        batch__month=month,
+    ).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
 
-    # Student income: sum of StudentInvoice.amount across all period batches
-    student_invoices = StudentInvoice.objects.filter(
-        batch__in=period_batches,
-        school=school,
-    )
-    income_pre_expenses = sum(
-        (inv.amount for inv in student_invoices), Decimal('0.00')
-    )
-
-    # Monthly expenses: sum of expense line items for this period
-    expense_items = SchoolExpenseItem.objects.filter(
+    expenses_amount = SchoolExpenseItem.objects.filter(
         school=school,
         period_start=period_start,
         period_end=period_end,
-    )
-    expenses_amount = sum(
-        (item.amount for item in expense_items), Decimal('0.00')
-    )
+    ).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
 
     # Teacher payroll (MAP-314): every approved batch — payroll invoice total
-    # when generated, else the per-lesson rule — so the card no longer
-    # overstates income until the last "Generate Teacher Invoice" click.
-    pay = approved_teacher_pay(school, batch.year, batch.month)
+    # when generated, else the per-lesson rule.
+    pay = approved_teacher_pay(school, year, month)
     total_teacher_pay = pay['total']
+
+    family = PreBillingInvoice.objects.filter(
+        school=school,
+        period_start=period_start,
+        status__in=FAMILY_INVOICE_STATUSES,
+    ).aggregate(
+        invoiced=Sum('amount'),
+        paid=Sum('amount', filter=Q(status='paid')),
+    )
 
     income_after_expenses = income_pre_expenses - expenses_amount
     income_after_payroll = income_after_expenses - total_teacher_pay
 
     return {
-        'income_pre_expenses': str(income_pre_expenses),
-        'expenses_amount': str(expenses_amount),
-        'income_after_expenses': str(income_after_expenses),
-        'income_after_payroll': str(income_after_payroll),
-        'teacher_pay_total': str(total_teacher_pay),
-        'teacher_pay_pending': str(pay['pending']),
+        'income_pre_expenses': _money(income_pre_expenses),
+        'expenses_amount': _money(expenses_amount),
+        'income_after_expenses': _money(income_after_expenses),
+        'income_after_payroll': _money(income_after_payroll),
+        'teacher_pay_total': _money(total_teacher_pay),
+        'teacher_pay_pending': _money(pay['pending']),
+        'invoiced_to_families': _money(family['invoiced'] or Decimal('0.00')),
+        'paid_so_far': _money(family['paid'] or Decimal('0.00')),
     }
 
 
-@api_view(['GET'])
-@permission_classes([IsAuthenticated])
-@management_required
-def management_dashboard_batches(request):
+def _family_row_amounts(pre_inv):
     """
-    List unique approved billing periods for the period selector, newest-first.
-
-    Returns one entry per (year, month) — deduplicated across multiple teachers
-    (Pitfall #2). Each entry: {batch_id, period_start, period_end, label}.
-
-    DASH-01/02/03/04 period selector (D-07).
-    School isolation: filter by request.user.school (T-21-05).
+    Row money fields read from the family invoice itself (owner ruling
+    2026-12-15). From the issued snapshot when present; an invoice issued
+    before snapshots existed shows its amount with no credit and counts its
+    linked lessons (owner, 2026-12-16).
     """
-    batches = MonthlyInvoiceBatch.objects.filter(
-        status='approved',
-        school=request.user.school,
-    ).order_by('-year', '-month')
-
-    seen = set()
-    result = []
-    for batch in batches:
-        key = (batch.year, batch.month)
-        if key in seen:
-            continue
-        seen.add(key)
-        period_start = date(batch.year, batch.month, 1)
-        period_end = date(
-            batch.year, batch.month,
-            calendar.monthrange(batch.year, batch.month)[1]
-        )
-        result.append({
-            'batch_id': batch.id,
-            'period_start': period_start.isoformat(),
-            'period_end': period_end.isoformat(),
-            'label': period_start.strftime('%B %Y'),
-        })
-
-    return Response(result)
-
-
-@api_view(['GET'])
-@permission_classes([IsAuthenticated])
-@management_required
-def management_dashboard_data(request, batch_id):
-    """
-    Full dashboard data for a billing period: summary cards + student billing + teacher payroll.
-
-    Looks up batch by (id, status='approved', school=request.user.school).
-    Aggregates ALL approved batches for the same (school, year, month).
-
-    Returns 404 if batch not found, wrong school, or not approved.
-
-    School isolation: T-21-05 — queryset always scoped to request.user.school.
-    """
-    try:
-        batch = MonthlyInvoiceBatch.objects.get(
-            id=batch_id,
-            status='approved',
-            school=request.user.school,
-        )
-    except MonthlyInvoiceBatch.DoesNotExist:
-        return Response({'error': 'Batch not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    period_start = date(batch.year, batch.month, 1)
-    period_end = date(
-        batch.year, batch.month,
-        calendar.monthrange(batch.year, batch.month)[1]
+    after_credit = pre_inv.amount
+    if pre_inv.issued_items is None:
+        return {
+            'amount': _money(after_credit),
+            'credit_applied': '0.00',
+            'amount_after_credit': _money(after_credit),
+            'lesson_credits': pre_inv.linked_lesson_count,
+        }
+    charges = sum(
+        (Decimal(item['charge']) for item in pre_inv.issued_items), Decimal('0.00')
     )
+    gross = charges + (pre_inv.issued_balance_owing or Decimal('0.00'))
+    return {
+        'amount': _money(gross),
+        'credit_applied': _money(max(Decimal('0.00'), gross - after_credit)),
+        'amount_after_credit': _money(after_credit),
+        'lesson_credits': len(pre_inv.issued_items),
+    }
 
-    # All approved batches for this school + period (one per teacher — Pitfall #2)
-    period_batches = MonthlyInvoiceBatch.objects.filter(
-        status='approved',
-        school=request.user.school,
-        year=batch.year,
-        month=batch.month,
-    ).select_related('invoice', 'teacher')
 
-    # Summary cards
-    summary = compute_dashboard_summary(batch, request.user.school)
+def build_dashboard_body(school, year, month):
+    """
+    Full dashboard body for one (year, month): summary cards, student billing
+    rows, teacher payroll rows and the period. None when the month has neither
+    an approved batch nor a sent / adjusted / paid family invoice.
 
-    # Teacher payroll rows (iterate period_batches — Pitfall #3: Invoice has no batch_id FK)
+    Student billing (MAP-397): one row per family invoice, its money from the
+    family invoice; invoice_id is the student's lowest StudentInvoice id of the
+    month or null. A student with an approval record and no issued family
+    invoice keeps one row per StudentInvoice, with the status of a draft
+    family invoice when one exists.
+
+    School isolation: every queryset is scoped to `school`.
+    """
+    period_start, period_end = _month_bounds(year, month)
+
+    # All approved batches for this school + month (one per teacher)
+    period_batches = list(
+        MonthlyInvoiceBatch.objects.filter(
+            status='approved', school=school, year=year, month=month,
+        ).select_related('invoice', 'teacher').order_by('id')
+    )
+    family_invoices = list(
+        PreBillingInvoice.objects.filter(
+            school=school,
+            period_start=period_start,
+            status__in=FAMILY_INVOICE_STATUSES,
+        ).select_related('student')
+        .annotate(linked_lesson_count=Count('lessons'))
+        .order_by('student__last_name', 'student__first_name', 'id')
+    )
+    if not period_batches and not family_invoices:
+        return None
+
+    # Teacher payroll rows (Invoice has no batch_id FK — read it from the batch)
     teacher_payroll = []
     for pb in period_batches:
         if pb.invoice:
@@ -2487,51 +2492,145 @@ def management_dashboard_data(request, batch_id):
                 'reference_number': inv.reference_number,
             })
 
-    # Student billing rows with PreBillingInvoice status lookup
-    student_invoices = StudentInvoice.objects.filter(
-        batch__in=period_batches,
-        school=request.user.school,
-    ).select_related('student')
+    student_invoices = list(
+        StudentInvoice.objects.filter(batch__in=period_batches, school=school)
+        .select_related('student')
+        .annotate(lesson_item_count=Count('lesson_items'))
+        .order_by('id')
+    )
+    first_approval_id = {}
+    for si in student_invoices:
+        first_approval_id.setdefault(si.student_id, si.id)
 
     student_billing = []
+    family_students = set()
+    for pre_inv in family_invoices:
+        family_students.add(pre_inv.student_id)
+        student_billing.append({
+            'invoice_id': first_approval_id.get(pre_inv.student_id),
+            'pre_billing_invoice_id': pre_inv.id,
+            'student_name': pre_inv.student.get_full_name(),
+            'period_start': period_start.isoformat(),
+            'period_end': period_end.isoformat(),
+            **_family_row_amounts(pre_inv),
+            'pre_billing_status': pre_inv.status,
+        })
+
+    # Students on an approved batch whose family invoice is not issued (draft,
+    # sending) or who have none (off Student Billing, older months).
+    unissued = {
+        pre.student_id: pre
+        for pre in PreBillingInvoice.objects.filter(
+            school=school,
+            period_start=period_start,
+            student_id__in={si.student_id for si in student_invoices} - family_students,
+        )
+    }
     for si in student_invoices:
-        pre_billing_status = None
-        pre_billing_invoice_id = None
-        try:
-            pre_inv = PreBillingInvoice.objects.get(
-                student=si.student,
-                school=request.user.school,
-                period_start=period_start,
-                period_end=period_end,
-            )
-            pre_billing_status = pre_inv.status
-            pre_billing_invoice_id = pre_inv.id
-        except PreBillingInvoice.DoesNotExist:
-            pass
+        if si.student_id in family_students:
+            continue
+        pre_inv = unissued.get(si.student_id)
         student_billing.append({
             'invoice_id': si.id,
-            'pre_billing_invoice_id': pre_billing_invoice_id,
+            'pre_billing_invoice_id': pre_inv.id if pre_inv else None,
             'student_name': si.student.get_full_name(),
             'period_start': period_start.isoformat(),
             'period_end': period_end.isoformat(),
             'amount': str(si.amount),
             'credit_applied': str(si.credit_applied),
             'amount_after_credit': str(si.amount_after_credit),
-            'lesson_credits': si.lesson_items.count(),
-            'pre_billing_status': pre_billing_status,
+            'lesson_credits': si.lesson_item_count,
+            'pre_billing_status': pre_inv.status if pre_inv else None,
         })
 
-    return Response({
-        'summary': summary,
+    return {
+        'summary': compute_dashboard_summary(school, year, month),
         'student_billing': student_billing,
         'teacher_payroll': teacher_payroll,
-        'period': {
-            'batch_id': batch.id,
-            'period_start': period_start.isoformat(),
-            'period_end': period_end.isoformat(),
-            'label': period_start.strftime('%B %Y'),
-        },
-    })
+        'period': _period_entry(
+            year, month, period_batches[0].id if period_batches else None
+        ),
+    }
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+@management_required
+def management_dashboard_batches(request):
+    """
+    List the months of the period selector, newest first, each month once.
+
+    A month is listed when it has an approved batch or a sent / adjusted /
+    paid family invoice (MAP-397). batch_id is the month's first approved
+    batch, null when it has none.
+
+    School isolation: filter by request.user.school (T-21-05).
+    """
+    school = request.user.school
+    months = {}
+    for year, month, batch_id in (
+        MonthlyInvoiceBatch.objects.filter(status='approved', school=school)
+        .order_by('id').values_list('year', 'month', 'id')
+    ):
+        months.setdefault((year, month), batch_id)
+    for period_start in (
+        PreBillingInvoice.objects.filter(
+            school=school, status__in=FAMILY_INVOICE_STATUSES,
+        ).values_list('period_start', flat=True).distinct()
+    ):
+        months.setdefault((period_start.year, period_start.month), None)
+
+    return Response([
+        _period_entry(year, month, months[(year, month)])
+        for year, month in sorted(months, reverse=True)
+    ])
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+@management_required
+def management_dashboard_data(request, batch_id):
+    """
+    Dashboard body for the month of an approved batch. Same body as
+    management_dashboard_period. 404 if the batch is not found, belongs to
+    another school, or is not approved.
+    """
+    try:
+        batch = MonthlyInvoiceBatch.objects.get(
+            id=batch_id,
+            status='approved',
+            school=request.user.school,
+        )
+    except MonthlyInvoiceBatch.DoesNotExist:
+        return Response({'error': 'Batch not found'}, status=status.HTTP_404_NOT_FOUND)
+    return Response(build_dashboard_body(request.user.school, batch.year, batch.month))
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+@management_required
+def management_dashboard_period(request):
+    """
+    Dashboard body for ?year=YYYY&month=M (MAP-397). 400 for a missing or
+    invalid year or month; 404 for a month with neither an approved batch nor
+    a sent / adjusted / paid family invoice.
+    """
+    try:
+        year = int(request.query_params.get('year', ''))
+        month = int(request.query_params.get('month', ''))
+        date(year, month, 1)
+    except (TypeError, ValueError):
+        return Response(
+            {'error': 'year and month are required: year as YYYY, month as 1-12'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    body = build_dashboard_body(request.user.school, year, month)
+    if body is None:
+        return Response(
+            {'error': 'No approved teacher invoices or family invoices for this month'},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    return Response(body)
 
 
 @api_view(['GET'])

@@ -120,6 +120,7 @@ urlpatterns = [
 
     # Phase 21: Billing Dashboard (DASH-01 through DASH-04)
     path('management/dashboard/batches/', views.management_dashboard_batches, name='management_dashboard_batches'),
+    path('management/dashboard/period/', views.management.management_dashboard_period, name='management_dashboard_period'),
     path('management/dashboard/<int:batch_id>/', views.management_dashboard_data, name='management_dashboard_data'),
     path('management/invoices/<int:pk>/', views.management_patch_invoice, name='management_patch_invoice'),
     path('management/expenses/<int:batch_id>/', views.management_upsert_expenses, name='management_upsert_expenses'),

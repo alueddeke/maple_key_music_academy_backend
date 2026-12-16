@@ -815,3 +815,300 @@ def test_legacy_invoice_management_routes_are_gone(management_client, school, te
         assert response.status_code == 404, (
             f"Expected 404 from {method.upper()} {url}, got {response.status_code}"
         )
+
+
+# ---------------------------------------------------------------------------
+# MAP-397 — months from family invoices; GET /management/dashboard/period/
+# ---------------------------------------------------------------------------
+
+PERIOD_URL = '/api/billing/management/dashboard/period/'
+
+
+def _make_family_invoice(
+    school, student, status='sent', amount=Decimal("200.00"),
+    charges=("50.00", "50.00", "50.00", "50.00"), balance_owing=Decimal("0.00"),
+    year=2026, month=6,
+):
+    """A Student Billing (PreBillingInvoice) invoice with an issued snapshot.
+    charges=None makes an invoice issued before snapshots existed."""
+    return PreBillingInvoice.objects.create(
+        school=school, student=student, status=status, amount=amount,
+        period_start=date(year, month, 1), period_end=date(year, month, 30),
+        issued_items=(
+            None if charges is None
+            else [{'date': f'{year}-{month:02d}-0{i + 1}', 'charge': c} for i, c in enumerate(charges)]
+        ),
+        issued_balance_owing=None if charges is None else balance_owing,
+    )
+
+
+@pytest.mark.django_db
+def test_month_list_includes_month_with_only_sent_family_invoices(
+    management_client, school, teacher_user, student_a
+):
+    """Req 1: a month with a sent family invoice and no approved batch is
+    listed with batch_id null; months stay newest first, each once."""
+    approved = _make_batch(teacher_user, school, status='approved', month=6, year=2026)
+    _make_family_invoice(school, student_a, status='sent', month=6)
+    _make_family_invoice(school, student_a, status='paid', month=12)
+
+    response = management_client.get('/api/billing/management/dashboard/batches/')
+
+    assert response.status_code == 200, response.data
+    assert response.json() == [
+        {'batch_id': None, 'period_start': '2026-12-01', 'period_end': '2026-12-31',
+         'label': 'December 2026', 'has_approved_batch': False},
+        {'batch_id': approved.id, 'period_start': '2026-06-01', 'period_end': '2026-06-30',
+         'label': 'June 2026', 'has_approved_batch': True},
+    ]
+
+
+@pytest.mark.django_db
+def test_month_list_excludes_month_with_only_draft_family_invoices(
+    management_client, school, student_a, student_a2
+):
+    """Req 1 (owner decision 2): draft and sending family invoices do not make
+    a month appear."""
+    _make_family_invoice(school, student_a, status='draft', month=11)
+    _make_family_invoice(school, student_a2, status='sending', month=11)
+
+    response = management_client.get('/api/billing/management/dashboard/batches/')
+
+    assert response.status_code == 200, response.data
+    assert response.json() == []
+
+
+@pytest.mark.django_db
+def test_period_without_approved_batch_returns_family_rows_and_no_payroll(
+    management_client, school, student_a, student_a2
+):
+    """Req 2: a month with family invoices only opens; one row per family
+    invoice with its status, no approval id, empty payroll, family totals."""
+    sent = _make_family_invoice(school, student_a, status='sent', month=12)
+    paid = _make_family_invoice(
+        school, student_a2, status='paid', amount=Decimal("90.00"),
+        charges=("45.00", "45.00"), month=12,
+    )
+
+    response = management_client.get(PERIOD_URL, {'year': 2026, 'month': 12})
+
+    assert response.status_code == 200, response.data
+    data = response.json()
+    assert data['period'] == {
+        'batch_id': None, 'period_start': '2026-12-01', 'period_end': '2026-12-31',
+        'label': 'December 2026', 'has_approved_batch': False,
+    }
+    assert data['teacher_payroll'] == []
+    rows = {row['pre_billing_invoice_id']: row for row in data['student_billing']}
+    assert set(rows) == {sent.id, paid.id}
+    assert rows[sent.id]['invoice_id'] is None
+    assert rows[sent.id]['pre_billing_status'] == 'sent'
+    assert rows[paid.id]['pre_billing_status'] == 'paid'
+    assert rows[paid.id]['amount_after_credit'] == '90.00'
+    assert Decimal(data['summary']['invoiced_to_families']) == sent.amount + paid.amount
+    assert Decimal(data['summary']['paid_so_far']) == paid.amount
+
+
+@pytest.mark.django_db
+def test_period_with_approved_batch_matches_legacy_route(
+    management_client, school, teacher_user, student_a, student_a2
+):
+    """Req 3: the period route and the batch_id route return the same body."""
+    batch = _make_batch(teacher_user, school, status='approved', month=6, year=2026)
+    batch.invoice = _make_teacher_invoice(school, teacher_user)
+    batch.save()
+    si1 = _make_student_invoice(batch, student_a, school)
+    si2 = _make_student_invoice(batch, student_a2, school)
+    family = _make_family_invoice(school, student_a2, status='paid', month=6)
+
+    legacy = management_client.get(f'/api/billing/management/dashboard/{batch.id}/')
+    period = management_client.get(PERIOD_URL, {'year': 2026, 'month': 6})
+
+    assert legacy.status_code == 200, legacy.data
+    assert period.status_code == 200, period.data
+    assert period.json() == legacy.json()
+    body = period.json()
+    assert body['period']['batch_id'] == batch.id
+    assert body['period']['has_approved_batch'] is True
+    assert len(body['teacher_payroll']) == 1
+    rows = {row['invoice_id']: row for row in body['student_billing']}
+    assert set(rows) == {si1.id, si2.id}
+    assert rows[si1.id]['pre_billing_invoice_id'] is None
+    assert rows[si2.id]['pre_billing_invoice_id'] == family.id
+    assert rows[si2.id]['amount_after_credit'] == str(family.amount)
+
+
+@pytest.mark.django_db
+def test_period_with_both_lists_unapproved_families_too(
+    management_client, school, teacher_user, student_a, student_a2
+):
+    """Req 4: an approved month also lists a family invoice whose student has
+    no approval record; that row carries invoice_id null."""
+    batch = _make_batch(teacher_user, school, status='approved', month=6, year=2026)
+    si = _make_student_invoice(batch, student_a, school)
+    unapproved = _make_family_invoice(school, student_a2, status='adjusted', month=6)
+
+    response = management_client.get(PERIOD_URL, {'year': 2026, 'month': 6})
+
+    assert response.status_code == 200, response.data
+    rows = response.json()['student_billing']
+    assert len(rows) == 2
+    by_student = {row['student_name']: row for row in rows}
+    assert by_student[student_a.get_full_name()]['invoice_id'] == si.id
+    assert by_student[student_a.get_full_name()]['pre_billing_invoice_id'] is None
+    family_row = by_student[student_a2.get_full_name()]
+    assert family_row['invoice_id'] is None
+    assert family_row['pre_billing_invoice_id'] == unapproved.id
+    assert family_row['pre_billing_status'] == 'adjusted'
+
+
+@pytest.mark.django_db
+def test_two_approval_records_give_one_family_row(
+    management_client, school, teacher_user, student_a, db
+):
+    """A student on two teachers' approved batches with one family invoice
+    shows one row, keyed to the lower approval id, amounts from the invoice."""
+    other_teacher = User.objects.create_user(
+        email="teacher_two@test.com", password="testpass123", user_type="teacher",
+        first_name="Two", last_name="Teacher", hourly_rate=Decimal("70.00"),
+        school=school, is_approved=True,
+    )
+    first = _make_student_invoice(_make_batch(teacher_user, school), student_a, school)
+    _make_student_invoice(_make_batch(other_teacher, school), student_a, school)
+    family = _make_family_invoice(school, student_a, status='paid', month=6)
+
+    response = management_client.get(PERIOD_URL, {'year': 2026, 'month': 6})
+
+    assert response.status_code == 200, response.data
+    rows = response.json()['student_billing']
+    assert len(rows) == 1
+    assert rows[0]['invoice_id'] == first.id
+    assert rows[0]['pre_billing_invoice_id'] == family.id
+    assert rows[0]['amount_after_credit'] == str(family.amount)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'charges, balance_owing, amount, expected',
+    [
+        # plain
+        (("50.00",) * 4, Decimal("0.00"), Decimal("200.00"), ('200.00', '0.00', '200.00', 4)),
+        # wallet credit applied at send
+        (("50.00",) * 4, Decimal("0.00"), Decimal("150.00"), ('200.00', '50.00', '150.00', 4)),
+        # balance owed from earlier lessons
+        (("50.00",) * 4, Decimal("30.00"), Decimal("230.00"), ('230.00', '0.00', '230.00', 4)),
+    ],
+    ids=['plain', 'credit', 'balance-owing'],
+)
+def test_family_row_amounts_from_issued_snapshot(
+    management_client, school, student_a, charges, balance_owing, amount, expected
+):
+    """Owner ruling 2026-12-15: row money comes from the family invoice."""
+    _make_family_invoice(
+        school, student_a, charges=charges, balance_owing=balance_owing, amount=amount,
+    )
+
+    response = management_client.get(PERIOD_URL, {'year': 2026, 'month': 6})
+
+    assert response.status_code == 200, response.data
+    row = response.json()['student_billing'][0]
+    assert (
+        row['amount'], row['credit_applied'], row['amount_after_credit'], row['lesson_credits']
+    ) == expected
+
+
+@pytest.mark.django_db
+def test_family_row_without_snapshot_uses_amount_and_linked_lessons(
+    management_client, school, teacher_user, student_a
+):
+    """Owner decision 2 (2026-12-16): an invoice issued before snapshots shows
+    its amount, no credit, and the number of lessons linked to it."""
+    from datetime import datetime, timezone as dt_timezone
+    from billing.models import Lesson
+    family = _make_family_invoice(
+        school, student_a, status='paid', amount=Decimal("180.00"), charges=None,
+    )
+    for day in (2, 9, 16):
+        family.lessons.add(Lesson.objects.create(
+            teacher=teacher_user, student=student_a, school=school,
+            scheduled_date=datetime(2026, 6, day, 15, tzinfo=dt_timezone.utc),
+            duration=Decimal("1.00"),
+        ))
+
+    response = management_client.get(PERIOD_URL, {'year': 2026, 'month': 6})
+
+    assert response.status_code == 200, response.data
+    row = response.json()['student_billing'][0]
+    assert (
+        row['amount'], row['credit_applied'], row['amount_after_credit'], row['lesson_credits']
+    ) == ('180.00', '0.00', '180.00', 3)
+
+
+@pytest.mark.django_db
+def test_approved_month_draft_family_invoice_keeps_approval_row(
+    management_client, school, teacher_user, student_a
+):
+    """Owner decision 1 (2026-12-16): approved month, family invoice still a
+    draft → the row keeps the approval amounts with status draft."""
+    batch = _make_batch(teacher_user, school)
+    si = _make_student_invoice(
+        batch, student_a, school, amount=Decimal("120.00"),
+        credit_applied=Decimal("20.00"), amount_after_credit=Decimal("100.00"),
+    )
+    draft = _make_family_invoice(school, student_a, status='draft', amount=Decimal("999.00"))
+
+    response = management_client.get(PERIOD_URL, {'year': 2026, 'month': 6})
+
+    assert response.status_code == 200, response.data
+    rows = response.json()['student_billing']
+    assert len(rows) == 1
+    assert rows[0]['invoice_id'] == si.id
+    assert rows[0]['pre_billing_invoice_id'] == draft.id
+    assert rows[0]['pre_billing_status'] == 'draft'
+    assert (rows[0]['amount'], rows[0]['credit_applied'], rows[0]['amount_after_credit']) == (
+        str(si.amount), str(si.credit_applied), str(si.amount_after_credit)
+    )
+    assert response.json()['summary']['invoiced_to_families'] == '0.00'
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'params',
+    [{}, {'year': 2026}, {'month': 6}, {'year': 'abc', 'month': 6},
+     {'year': 2026, 'month': 13}, {'year': 2026, 'month': 0}],
+    ids=['none', 'no-month', 'no-year', 'bad-year', 'month-13', 'month-0'],
+)
+def test_period_rejects_missing_or_invalid_month(management_client, params):
+    response = management_client.get(PERIOD_URL, params)
+
+    assert response.status_code == 400
+    assert set(response.json()) == {'error'}
+
+
+@pytest.mark.django_db
+def test_period_without_records_is_404(management_client, school, student_a):
+    """Neither an approved batch nor an issued family invoice → 404."""
+    _make_family_invoice(school, student_a, status='draft', month=6)
+
+    response = management_client.get(PERIOD_URL, {'year': 2026, 'month': 6})
+
+    assert response.status_code == 404
+    assert set(response.json()) == {'error'}
+
+
+@pytest.mark.django_db
+def test_period_school_isolation(
+    management_client, second_school_management_client, school, teacher_user, student_a
+):
+    """School B sees neither school A's month in the list nor its body."""
+    _make_batch(teacher_user, school, status='approved', month=6, year=2026)
+    _make_family_invoice(school, student_a, status='paid', month=7)
+
+    listed = second_school_management_client.get('/api/billing/management/dashboard/batches/')
+    june = second_school_management_client.get(PERIOD_URL, {'year': 2026, 'month': 6})
+    july = second_school_management_client.get(PERIOD_URL, {'year': 2026, 'month': 7})
+
+    assert listed.json() == []
+    assert june.status_code == 404
+    assert july.status_code == 404
+    assert management_client.get(PERIOD_URL, {'year': 2026, 'month': 7}).status_code == 200
