@@ -4,7 +4,7 @@ Unit tests for Phase 21 dashboard summary card aggregation helper.
 RED until Plan 02 Task 2 introduces compute_dashboard_summary in
 billing/views/management.py.
 
-Tests exercise compute_dashboard_summary(batch, school) directly (pure function).
+Tests exercise compute_dashboard_summary(school, year, month) directly (pure function).
 Uses @pytest.mark.django_db for DB access but no APIClient overhead.
 
 Coverage (Phase 16 Principles):
@@ -29,6 +29,7 @@ from billing.models import (
     StudentInvoice,
     Invoice,
     SchoolExpenseItem,
+    PreBillingInvoice,
 )
 
 User = get_user_model()
@@ -140,7 +141,7 @@ def test_summary_aggregation_no_expenses(school, teacher_user, db):
     _make_student_invoice(batch, student2, school, amount=Decimal("200.00"))
     _make_student_invoice(batch, student3, school, amount=Decimal("300.00"))
 
-    result = compute_dashboard_summary(batch, school)
+    result = compute_dashboard_summary(school, batch.year, batch.month)
 
     assert result['income_pre_expenses'] == '600.00', (
         f"Expected '600.00', got '{result['income_pre_expenses']}'"
@@ -205,7 +206,7 @@ def test_summary_aggregation_with_expenses(school, teacher_user, db):
         notes='test expenses',
     )
 
-    result = compute_dashboard_summary(batch, school)
+    result = compute_dashboard_summary(school, batch.year, batch.month)
 
     assert result['income_pre_expenses'] == '600.00', (
         f"Expected '600.00', got '{result['income_pre_expenses']}'"
@@ -233,7 +234,7 @@ def test_summary_aggregation_zero_invoices(school, teacher_user, db):
 
     batch = _make_batch(teacher_user, school, status='approved', month=6, year=2026)
 
-    result = compute_dashboard_summary(batch, school)
+    result = compute_dashboard_summary(school, batch.year, batch.month)
 
     assert result['income_pre_expenses'] == '0.00', (
         f"Expected '0.00' (string Decimal), got '{result['income_pre_expenses']}'"
@@ -275,7 +276,7 @@ def test_summary_aggregation_negative_after_payroll(school, teacher_user, db):
         notes='heavy month',
     )
 
-    result = compute_dashboard_summary(batch, school)
+    result = compute_dashboard_summary(school, batch.year, batch.month)
 
     assert result['income_pre_expenses'] == '100.00', (
         f"Expected '100.00', got '{result['income_pre_expenses']}'"
@@ -316,7 +317,7 @@ def test_summary_counts_approved_batch_without_payroll_invoice(school, teacher_u
     pending_pay = item.calculate_teacher_payment()
     assert pending_pay > 0
 
-    result = compute_dashboard_summary(generated, school)
+    result = compute_dashboard_summary(school, generated.year, generated.month)
 
     assert Decimal(result['teacher_pay_pending']) == pending_pay
     assert Decimal(result['teacher_pay_total']) == Decimal("150.00") + pending_pay
@@ -342,10 +343,59 @@ def test_summary_pending_pay_is_two_decimal_places_on_the_wire(school, teacher_u
         teacher_rate=Decimal("45.00"), student_rate=Decimal("60.00"), status="confirmed",
     )
 
-    result = compute_dashboard_summary(pending, school)
+    result = compute_dashboard_summary(school, pending.year, pending.month)
 
     money = re.compile(r"^-?(?:0|[1-9]\d{0,7})\.\d{2}$")
     for key, value in result.items():
         assert money.match(value), f"{key} = {value!r} is not a 2dp money string"
     assert result['teacher_pay_pending'] == '33.75'
     assert result['income_after_payroll'] == '66.25'
+
+
+def _make_family_invoice(school, student, status, amount, year=2026, month=6):
+    return PreBillingInvoice.objects.create(
+        school=school, student=student, status=status, amount=amount,
+        period_start=date(year, month, 1), period_end=date(year, month, 28),
+    )
+
+
+@pytest.mark.django_db
+def test_summary_family_totals_count_issued_invoices_only(school, second_school, db):
+    """MAP-397: invoiced_to_families sums what sent / adjusted / paid family
+    invoices ask for; paid_so_far is the paid part. Drafts, other months and
+    other schools are left out."""
+    students = [
+        User.objects.create_user(
+            email=f"fam{i}@test.com", password="testpass123", user_type="student",
+            first_name=f"F{i}", last_name="Test", school=school, is_approved=True,
+        )
+        for i in range(5)
+    ]
+    sent = _make_family_invoice(school, students[0], 'sent', Decimal("120.00"))
+    adjusted = _make_family_invoice(school, students[1], 'adjusted', Decimal("80.50"))
+    paid = _make_family_invoice(school, students[2], 'paid', Decimal("200.00"))
+    _make_family_invoice(school, students[3], 'draft', Decimal("999.00"))
+    _make_family_invoice(school, students[4], 'paid', Decimal("50.00"), month=7)
+    other_student = User.objects.create_user(
+        email="fam_other@test.com", password="testpass123", user_type="student",
+        first_name="O", last_name="Test", school=second_school, is_approved=True,
+    )
+    _make_family_invoice(second_school, other_student, 'paid', Decimal("70.00"))
+
+    result = compute_dashboard_summary(school, 2026, 6)
+
+    assert Decimal(result['invoiced_to_families']) == sent.amount + adjusted.amount + paid.amount
+    assert Decimal(result['paid_so_far']) == paid.amount
+    assert result['income_pre_expenses'] == '0.00'
+    assert result['teacher_pay_total'] == '0.00'
+
+
+@pytest.mark.django_db
+def test_summary_family_totals_zero_without_family_invoices(school, teacher_user, db):
+    """MAP-397: both new keys are 2dp strings, never null."""
+    batch = _make_batch(teacher_user, school)
+
+    result = compute_dashboard_summary(school, batch.year, batch.month)
+
+    assert result['invoiced_to_families'] == '0.00'
+    assert result['paid_so_far'] == '0.00'
