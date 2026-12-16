@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from .views.pre_billing import management_pre_billing_recall
 
 #function as endpoints for the billing app
 
@@ -115,6 +116,7 @@ urlpatterns = [
     path('management/pre-billing/<int:invoice_id>/send/', views.management_pre_billing_send, name='management_pre_billing_send'),
     path('management/pre-billing/<int:invoice_id>/remove-lesson/', views.management_pre_billing_remove_lesson, name='management_pre_billing_remove_lesson'),
     path('management/pre-billing/<int:invoice_id>/resend-email/', views.management_pre_billing_resend_email, name='management_pre_billing_resend_email'),
+    path('management/pre-billing/<int:invoice_id>/recall/', management_pre_billing_recall, name='management_pre_billing_recall'),
     path('management/pre-billing/<int:invoice_id>/skip-date/', views.management_pre_billing_skip_date, name='management_pre_billing_skip_date'),
     path('management/pre-billing/<int:invoice_id>/restore-date/', views.management_pre_billing_restore_date, name='management_pre_billing_restore_date'),
 
