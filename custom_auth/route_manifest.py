@@ -130,6 +130,7 @@ ROUTE_MANIFEST = {
     'management_pre_billing_send': MANAGEMENT_ONLY,
     'management_pre_billing_remove_lesson': MANAGEMENT_ONLY,
     'management_pre_billing_resend_email': MANAGEMENT_ONLY,
+    'management_pre_billing_recall': MANAGEMENT_ONLY,
     'management_pre_billing_skip_date': MANAGEMENT_ONLY,
     'management_pre_billing_restore_date': MANAGEMENT_ONLY,
     'management_dashboard_batches': MANAGEMENT_ONLY,
