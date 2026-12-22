@@ -12,11 +12,16 @@ Covers:
   items in OPEN teacher batches (draft/submitted): off-cadence dates removed,
   past items, one-offs and approved batches untouched, switching back re-adds
 - The teacher's own batch load does not resurrect what the projection dropped
+- MAP-426: a schedule set to inactive is cleaned from every open batch, also
+  when no active schedule is left; pause gets the same fix; "future" is the
+  school's date; the PUT adds no response key
 """
 
 import pytest
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from unittest import mock
+from zoneinfo import ZoneInfo
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -216,9 +221,9 @@ def _shift_month(year, month, delta):
 def _future_month_wednesdays(months_ahead=1):
     """(year, month, [first_wed, second_wed]) of a month strictly in the future.
 
-    ``reconcile_open_batches_for_student`` only touches items dated after the
-    real ``date.today()``; the first Wednesday of any month is on the 7th at the
-    latest, so both dates are always inside the month.
+    ``reconcile_open_batches_for_student`` only touches items dated after
+    today, the school's date; the first Wednesday of any month is on the 7th at
+    the latest, so both dates are always inside the month.
     """
     today = date.today()
     year, month = _shift_month(today.year, today.month, months_ahead)
@@ -333,3 +338,91 @@ class TestIntervalChangeReconcilesOpenBatches:
         )
         assert resp.status_code in (status.HTTP_200_OK, status.HTTP_201_CREATED), resp.data
         assert removed.isdisjoint(_batch_dates(batch, assigned_student))
+
+
+# ---------------------------------------------------------------------------
+# MAP-426: open months come from the lessons that exist, too
+# ---------------------------------------------------------------------------
+
+SCHOOL_TZ = ZoneInfo('America/Toronto')
+
+
+@pytest.mark.django_db
+class TestScheduleEditsReachEveryOpenMonth:
+
+    def test_inactive_schedule_cleans_draft_and_submitted_months_keeps_past_and_approved(
+        self, management_client, assigned_student, weekly_wed_schedule, teacher_user, school
+    ):
+        batches = {}
+        for months_ahead, batch_status in ((1, 'draft'), (2, 'submitted'), (3, 'approved')):
+            year, month, weds = _future_month_wednesdays(months_ahead)
+            batches[batch_status] = (
+                _make_batch(teacher_user, school, assigned_student, weekly_wed_schedule,
+                            month, year, batch_status, weds),
+                set(weds),
+            )
+        past = date.today() - timedelta(days=14)
+        past_batch = _make_batch(teacher_user, school, assigned_student, weekly_wed_schedule,
+                                 past.month, past.year, 'draft', [past])
+
+        resp = management_client.put(
+            _detail_url(assigned_student.id, weekly_wed_schedule.id),
+            {'is_active': False}, format='json')
+
+        assert resp.status_code == status.HTTP_200_OK, resp.data
+        assert _batch_dates(batches['draft'][0], assigned_student) == set()
+        assert _batch_dates(batches['submitted'][0], assigned_student) == set()
+        assert _batch_dates(batches['approved'][0], assigned_student) == batches['approved'][1]
+        assert _batch_dates(past_batch, assigned_student) == {past}
+
+    def test_pause_cleans_lessons_left_by_an_inactive_schedule(
+        self, management_client, assigned_student, weekly_wed_schedule, teacher_user, school
+    ):
+        year, month, weds = _future_month_wednesdays()
+        batch = _make_batch(teacher_user, school, assigned_student, weekly_wed_schedule,
+                            month, year, 'draft', weds)
+        # The state the old code left behind: schedule off, its lessons still there.
+        weekly_wed_schedule.is_active = False
+        weekly_wed_schedule.save(update_fields=['is_active'])
+        far_year, far_month, far_weds = _future_month_wednesdays(6)
+
+        resp = management_client.post(
+            reverse('student_pause_lessons', args=[assigned_student.id]),
+            {'pause_start': far_weds[0].isoformat(), 'pause_end': far_weds[1].isoformat()},
+            format='json')
+
+        assert resp.status_code == status.HTTP_200_OK, resp.data
+        assert _batch_dates(batch, assigned_student) == set()
+
+    def test_put_adds_no_response_key(
+        self, management_client, assigned_student, weekly_wed_schedule
+    ):
+        url = _detail_url(assigned_student.id, weekly_wed_schedule.id)
+        before = management_client.get(url)
+
+        resp = management_client.put(url, {'lesson_type': 'online'}, format='json')
+
+        assert resp.status_code == status.HTTP_200_OK, resp.data
+        assert set(resp.data) == set(before.data)
+        assert resp.data['lesson_type'] == 'online'
+
+    def test_schedule_edit_uses_the_school_date_in_the_toronto_evening(
+        self, management_client, assigned_student, weekly_wed_schedule, teacher_user, school
+    ):
+        # Tuesday 23:30 in Toronto is already Wednesday in UTC. The Wednesday
+        # lesson is tomorrow for the school, so it is a future lesson.
+        evening = datetime(2027, 3, 9, 23, 30, tzinfo=SCHOOL_TZ)
+        today, tomorrow = evening.date(), evening.date() + timedelta(days=1)
+        assert evening.astimezone(ZoneInfo('UTC')).date() == tomorrow
+        last_week, next_week = tomorrow - timedelta(days=7), tomorrow + timedelta(days=7)
+        batch = _make_batch(teacher_user, school, assigned_student, weekly_wed_schedule,
+                            today.month, today.year, 'draft',
+                            [last_week, today, tomorrow, next_week])
+
+        with mock.patch('django.utils.timezone.now', return_value=evening):
+            resp = management_client.put(
+                _detail_url(assigned_student.id, weekly_wed_schedule.id),
+                {'is_active': False}, format='json')
+
+        assert resp.status_code == status.HTTP_200_OK, resp.data
+        assert _batch_dates(batch, assigned_student) == {last_week, today}
