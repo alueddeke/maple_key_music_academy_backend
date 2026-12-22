@@ -821,13 +821,32 @@ def recurring_schedule_detail(request, student_id, schedule_id):
         # active while it runs, so it would delete nothing. A lesson moved out
         # of a slot that has already passed stays too, like the past lesson it
         # stands for (MAP-263).
+        #
+        # One transaction (MAP-439), in the order of the PUT above: the
+        # schedule, the Monthly Invoices, then rows. The open months that hold
+        # these items are locked and only their items are removed: a month
+        # that is approved while this waits is no longer in the list and keeps
+        # every lesson it was approved with.
         today = timezone.localdate(timezone=SCHOOL_TZ)
-        BatchLessonItem.objects.filter(
-            recurring_schedule=schedule,
-            batch__status__in=['draft', 'submitted'],
-            scheduled_date__gt=today,
-        ).exclude(original_scheduled_date__lte=today).delete()
-        schedule.delete()
+        with transaction.atomic():
+            try:
+                schedule = (
+                    RecurringLessonsSchedule.objects.select_for_update(no_key=True)
+                    .get(pk=schedule.pk)
+                )
+            except RecurringLessonsSchedule.DoesNotExist:
+                return Response({'error': 'Schedule not found'}, status=status.HTTP_404_NOT_FOUND)
+            future_items = BatchLessonItem.objects.filter(
+                recurring_schedule=schedule,
+                scheduled_date__gt=today,
+            ).exclude(original_scheduled_date__lte=today)
+            open_months = list(
+                MonthlyInvoiceBatch.objects.select_for_update()
+                .filter(status__in=['draft', 'submitted'], pk__in=future_items.values('batch_id'))
+                .order_by('pk')
+            )
+            future_items.filter(batch__in=open_months).delete()
+            schedule.delete()
         return Response({
             'message': 'Recurring schedule deleted successfully'
         }, status=status.HTTP_200_OK)
