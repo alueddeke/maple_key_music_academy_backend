@@ -82,8 +82,12 @@ jobs:
       - name: Install pip-audit
         run: pip install pip-audit==2.10.1
 
+      # MAP-441: pillow CVE-2026-137940 (ImageMath divide/modulo,
+      # GHSA-rr9w-vmjp-9cg9) is ignored. No patched release exists; the app
+      # never calls ImageMath. Accepted by the owner 2026-12-22. Review on
+      # 2027-01-05; remove when pillow is updated.
       - name: Audit Python dependencies
-        run: pip-audit -r requirements.txt
+        run: pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
 
   build_and_push:
     needs: [test, pip-audit]
