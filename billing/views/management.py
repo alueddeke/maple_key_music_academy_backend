@@ -1122,26 +1122,35 @@ def management_student_trial_lesson(request, student_id):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     # POST
+    def validate():
+        """(validated data, None), or (None, the 400 for this body) as things stand now."""
+        serializer = TrialLessonCreateSerializer(
+            data=request.data, context={'request': request, 'student': student}
+        )
+        if serializer.is_valid():
+            return serializer.validated_data, None
+        errors = serializer.errors
+        if 'error' in errors and 'fields' not in errors:
+            # validate() raised {'error': msg}; DRF list-wraps it. Flatten to the
+            # fixed wire body.
+            errors = {'error': str(errors['error'][0])}
+        return None, Response(errors, status=status.HTTP_400_BAD_REQUEST)
+
     with transaction.atomic():
         # Serialise concurrent POSTs for the same student: lock the student row
-        # (SELECT ... FOR UPDATE on custom_auth_user). Locking the student's
+        # (SELECT ... FOR NO KEY UPDATE on custom_auth_user). Locking the student's
         # existing trial items would lock nothing on a first POST, so two
         # concurrent first POSTs would both create. The second request blocks
         # here until the first commits, then fails the per-teacher check in
         # validate() (MAP-299).
-        student = User.objects.select_for_update().get(pk=student.pk)
-        serializer = TrialLessonCreateSerializer(
-            data=request.data, context={'request': request, 'student': student}
-        )
-        if not serializer.is_valid():
-            errors = serializer.errors
-            if 'error' in errors and 'fields' not in errors:
-                # validate() raised {'error': msg}; DRF list-wraps it. Flatten to the
-                # fixed wire body.
-                return Response({'error': str(errors['error'][0])}, status=status.HTTP_400_BAD_REQUEST)
-            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
-
-        data = serializer.validated_data
+        # NO KEY (MAP-439): this request goes on to wait for Monthly Invoices,
+        # and whoever holds one (an approval, a month being opened) writes
+        # rows that point at this student. A full row lock here would stop
+        # their commit while this waits for them.
+        student = User.objects.select_for_update(no_key=True).get(pk=student.pk)
+        data, refused = validate()
+        if refused:
+            return refused
         teacher = data['teacher']
         lesson_date = data['date']
 
@@ -1154,6 +1163,23 @@ def management_student_trial_lesson(request, student_id):
             defaults={'status': 'draft'},
         )
 
+        # MAP-439: the trial's month and this teacher's open months are locked
+        # before a row of them is written, and the body is validated again
+        # under the locks. A month approved while this waited is not in
+        # open_months, so its rows are left alone, and the request gets the
+        # answer it would get for that approved month.
+        locked_months = list(
+            MonthlyInvoiceBatch.objects.select_for_update()
+            .filter(Q(pk=batch.pk) | Q(teacher=teacher, status__in=['draft', 'submitted']))
+            .order_by('pk')
+        )
+        open_months = [month for month in locked_months if month.status in ('draft', 'submitted')]
+        data, refused = validate()
+        if refused:
+            # Nothing of this request is kept, a month created above included.
+            transaction.set_rollback(True)
+            return refused
+
         teacher_rate, student_rate = resolve_rates(
             request.user.school, teacher, data['lesson_type']
         )
@@ -1165,8 +1191,7 @@ def management_student_trial_lesson(request, student_id):
         BatchLessonItem.objects.filter(
             student=student,
             status='trial',
-            batch__teacher=teacher,
-            batch__status__in=['draft', 'submitted'],
+            batch__in=open_months,
         ).exclude(recurring_schedule__isnull=True, is_one_off=False).update(status='confirmed')
 
         # BatchLessonItem.save() auto-trial rule (zero history -> 'trial') agrees with
