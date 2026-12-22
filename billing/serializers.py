@@ -606,9 +606,14 @@ class MonthlyInvoiceBatchSerializer(serializers.ModelSerializer):
             'lesson_items', 'total_teacher_payment', 'total_student_charges',
             'lesson_count', 'paystub_url', 'archived_at', 'created_at', 'updated_at'
         ]
+        # MAP-440: no model field is writable through this serializer. A month's
+        # status, teacher, period, review and payment fields change only on
+        # their own routes (Submit, Invoice Review, mark as paid, archive).
         read_only_fields = [
-            'batch_number', 'submitted_at', 'reviewed_by', 'reviewed_at',
-            'invoice', 'created_at', 'updated_at'
+            'batch_number', 'teacher', 'month', 'year', 'status',
+            'submitted_at', 'reviewed_by', 'reviewed_at', 'rejection_reason',
+            'invoice', 'payment_method', 'payment_date', 'archived_at',
+            'created_at', 'updated_at'
         ]
 
     def get_total_teacher_payment(self, obj):
