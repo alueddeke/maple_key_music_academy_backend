@@ -1713,14 +1713,19 @@ def management_batch_detail(request, batch_id):
 @api_view(['PATCH'])
 @permission_classes([IsAuthenticated])
 @management_required
+@transaction.atomic
 def management_edit_lesson_notes(request, batch_id, item_id):
     """
     Edit teacher notes for a specific lesson item in a batch.
     Management can fix minor typos before approving.
     Only allowed for batches in 'submitted' status.
+
+    One transaction with the batch locked (MAP-439): the status is read under
+    the lock, so the edit lands before an approval reads the item, or waits
+    for the approval and is refused.
     """
     try:
-        batch = MonthlyInvoiceBatch.objects.get(
+        batch = MonthlyInvoiceBatch.objects.select_for_update().get(
             id=batch_id,
             school=request.user.school
         )
@@ -1774,14 +1779,16 @@ BULK_ALLOWED_STATUSES = [
 @api_view(['PUT'])
 @permission_classes([IsAuthenticated])
 @management_required
+@transaction.atomic
 def management_batch_lesson_items_bulk(request, batch_id):
     """
     PUT: one status + one note on many items of a submitted batch (MAP-176).
     All-or-nothing; body and responses in billing/services/bulk_lesson_items.py.
     No waive-limit conversion: management edits are the override (MAP-101).
+    One transaction with the batch locked, like the single edit (MAP-439).
     """
     try:
-        batch = MonthlyInvoiceBatch.objects.get(
+        batch = MonthlyInvoiceBatch.objects.select_for_update().get(
             id=batch_id,
             school=request.user.school
         )
