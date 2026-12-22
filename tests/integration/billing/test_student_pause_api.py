@@ -14,8 +14,9 @@ Covers:
 
 import calendar
 import pytest
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 from django.urls import reverse
 from rest_framework.test import APIClient
 from rest_framework import status
@@ -547,15 +548,9 @@ class TestReconcileKeepsItemsMovedFromAPastSlot:
 
     @pytest.fixture(autouse=True)
     def _pin_today(self, monkeypatch):
-        import billing.views.management as management_views
-        pinned = self.SECOND_WED
-
-        class _PinnedDate(date):
-            @classmethod
-            def today(cls):
-                return pinned
-
-        monkeypatch.setattr(management_views, 'date', _PinnedDate)
+        # "Today" is the school's date (MAP-426): pin the clock it is read from.
+        noon = datetime.combine(self.SECOND_WED, time(12, 0), tzinfo=ZoneInfo('America/Toronto'))
+        monkeypatch.setattr('django.utils.timezone.now', lambda: noon)
 
     def _slots(self, batch, student):
         return set(

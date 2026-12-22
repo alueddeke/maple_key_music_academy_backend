@@ -11,7 +11,8 @@ the month, across all teachers. Nothing here keeps a second copy:
 
 Reading functions never write. Writing functions are: ensure_month_rows,
 sync_student_months, refresh_draft, skip_lesson, restore_lesson,
-release_lock_on_edit, follow_schedule_duration.
+release_lock_on_edit, follow_schedule_duration, follow_schedule_type,
+land_moved_lessons, store_draft_amounts.
 
 Applies to students on Student Billing. Students who are off keep the
 schedule projection (invoice_sending.projected_items).
@@ -48,6 +49,11 @@ CENT = Decimal('0.01')
 
 CHARGED_STATUSES = ('confirmed', 'completed', 'forfeited')
 NOT_HELD_STATUSES = ('waived', 'teacher_cancelled', 'cancelled')
+# A lesson that did not take place, charged or not. A move to another teacher
+# keeps the mark (MAP-426).
+KEPT_ON_TEACHER_MOVE = NOT_HELD_STATUSES + ('forfeited',)
+# A Monthly Invoice a schedule edit may still change (MAP-426).
+OPEN_MONTH_STATUSES = ('draft', 'submitted')
 # An invoice the family has, or may have ('sending' = Helcim may hold it).
 ISSUED_STATUSES = ('sending', 'sent', 'adjusted', 'paid')
 UNPAID_STATUSES = ('sending', 'sent', 'adjusted')
@@ -559,3 +565,89 @@ def follow_schedule_duration(schedule, old_duration):
         scheduled_date__gt=_school_today(),
         duration=old_duration,
     ).update(duration=schedule.duration)
+
+
+def follow_schedule_type(schedule, old_type, old_teacher_rate, old_student_rate):
+    """
+    A schedule's lesson type changed and its rates were resolved again: future
+    rows of open months that still have the old type and both old rates take
+    the new ones. A type or rate edited by hand is kept. A skipped row follows
+    too, so Restore brings back the new price. A lesson moved out of a slot
+    that has already passed (MAP-263) never changes.
+    """
+    if schedule.lesson_type == old_type:
+        return
+    today = _school_today()
+    BatchLessonItem.objects.filter(
+        recurring_schedule=schedule,
+        batch__status__in=OPEN_MONTH_STATUSES,
+        scheduled_date__gt=today,
+        lesson_type=old_type,
+        teacher_rate=old_teacher_rate,
+        student_rate=old_student_rate,
+    ).exclude(original_scheduled_date__lte=today).update(
+        lesson_type=schedule.lesson_type,
+        teacher_rate=schedule.teacher_rate,
+        student_rate=schedule.student_rate,
+    )
+
+
+def land_moved_lessons(schedule, removed):
+    """
+    A schedule moved to another teacher. `removed` are its rows the old
+    teacher's open months lost. Call inside transaction.atomic().
+
+    Every month that lost lessons gets the new teacher's Monthly Invoice and
+    rows: the month is created when the teacher has none, and an approved
+    month gains nothing. A lesson that was skipped by management or marked as
+    not held stays that way on the new teacher's row with the same date and
+    time (owner ruling 2026-12-22). Another day or time is a new lesson.
+    """
+    months = sorted({(row.batch.year, row.batch.month) for row in removed})
+    for year, month in months:
+        ensure_month_rows(schedule.teacher, schedule.school, year, month)
+    for old in removed:
+        if old.status not in KEPT_ON_TEACHER_MOVE:
+            continue
+        BatchLessonItem.objects.filter(
+            recurring_schedule=schedule,
+            batch__teacher=schedule.teacher,
+            batch__status__in=OPEN_MONTH_STATUSES,
+            scheduled_date=old.scheduled_date,
+            start_time=old.start_time,
+            original_scheduled_date__isnull=True,
+            billing_excluded=False,
+        ).exclude(status__in=KEPT_ON_TEACHER_MOVE).update(
+            status=old.status,
+            cancellation_reason=old.cancellation_reason,
+            billing_excluded=old.billing_excluded,
+        )
+
+
+def lock_student_drafts(student, school):
+    """
+    The student's draft family invoices, locked. Call inside
+    transaction.atomic() before any Monthly Invoice or row is locked: Skip,
+    Restore and Send take the invoice first too.
+    """
+    return list(
+        PreBillingInvoice.objects
+        .select_for_update(of=('self',)).select_related('student', 'school')
+        .filter(student=student, school=school, status='draft')
+        .order_by('pk')
+    )
+
+
+def store_draft_amounts(drafts):
+    """
+    The rows under these locked drafts changed: store the amount the rows now
+    give, so the list, the invoice page and the record agree (as Skip and
+    Restore do). A draft that is not read from the rows is left alone.
+    """
+    for invoice in drafts:
+        if not reads_rows(invoice):
+            continue
+        amount = amount_due(invoice.student, invoice.school, invoice.period_start).amount
+        if amount != invoice.amount:
+            invoice.amount = amount
+            invoice.save(update_fields=['amount', 'updated_at'])
