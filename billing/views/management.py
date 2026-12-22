@@ -1812,13 +1812,19 @@ def management_approve_batch(request, batch_id):
     """
     Approve batch and generate Helcim CSV (atomic operation).
 
-    Steps:
-    1. Validate all students have complete billable contact data
-    2. Generate StudentInvoice records for each student (completed lessons only)
-    3. Mark batch as approved
-    4. Generate and return Helcim CSV file
+    Steps, all in one transaction:
+    1. Lock the batch and check again that it is still submitted (MAP-439)
+    2. Validate all students have complete billable contact data
+    3. Generate StudentInvoice records for each student (completed lessons only)
+    4. Mark batch as approved
+    5. Generate and return Helcim CSV file
 
     If any step fails, entire transaction is rolled back.
+
+    The batch lock comes first, before any row is read: a writer of this
+    month's rows locks the batch too, so it either finishes before the rows
+    are read here or waits and then finds the month approved. Of two approvals
+    at once, the second waits and gets the 400 below.
     """
     from django.db import transaction
     from ..models import StudentInvoice, SchoolSettings, StudentCreditAccount, PreBillingInvoice
@@ -1841,23 +1847,36 @@ def management_approve_batch(request, batch_id):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    # VALIDATION PHASE: Check billable contacts before starting transaction
-    validation_errors = validate_batch_billable_contacts(batch)
-    if validation_errors:
-        return Response(
-            {
-                'error': 'Cannot approve batch - incomplete student data',
-                'validation_errors': validation_errors
-            },
-            status=status.HTTP_400_BAD_REQUEST
-        )
-
     # Get school settings for payment terms
     school_settings = SchoolSettings.get_settings_for_school(batch.school)
 
     try:
         with transaction.atomic():
             from decimal import Decimal
+
+            # MAP-439: the read above took no lock. Lock the batch and check
+            # again; everything below uses the locked record.
+            try:
+                batch = MonthlyInvoiceBatch.objects.select_for_update().get(pk=batch.pk)
+            except MonthlyInvoiceBatch.DoesNotExist:
+                return Response({'error': 'Batch not found'}, status=status.HTTP_404_NOT_FOUND)
+            if batch.status != 'submitted':
+                return Response(
+                    {'error': 'Batch must be in submitted status'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # VALIDATION PHASE: check billable contacts, under the lock so the
+            # students checked are those of the rows charged below.
+            validation_errors = validate_batch_billable_contacts(batch)
+            if validation_errors:
+                return Response(
+                    {
+                        'error': 'Cannot approve batch - incomplete student data',
+                        'validation_errors': validation_errors
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
             # Group billable items by student (cancelled items skipped entirely).
             # 'confirmed' and 'completed' are both billable in the pre-billing model —
