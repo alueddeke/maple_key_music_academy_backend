@@ -439,6 +439,25 @@ def _parse_rate(raw, field_name, label):
     return value, None
 
 
+def _set_open_rows_teacher_rate(teacher, lesson_type, rate):
+    """
+    Give the teacher's rows of this lesson type in open (draft/submitted)
+    Monthly Invoices the rate. The months are locked first and only their rows
+    are written (MAP-439): a month that is approved while this waits is no
+    longer in the list, so its rows keep the rate its lessons were recorded
+    with, and an approval that starts now waits and reads the new rate.
+    """
+    with transaction.atomic():
+        open_months = list(
+            MonthlyInvoiceBatch.objects.select_for_update()
+            .filter(teacher=teacher, status__in=['draft', 'submitted'])
+            .order_by('pk')
+        )
+        BatchLessonItem.objects.filter(
+            batch__in=open_months, lesson_type=lesson_type,
+        ).update(teacher_rate=rate)
+
+
 @api_view(['GET', 'PATCH'])
 @management_required
 def teacher_detail(request, pk):
@@ -502,11 +521,7 @@ def teacher_detail(request, pk):
                 ).update(teacher_rate=new_rate)
 
                 # Update lesson items in open (draft/submitted) batches
-                BatchLessonItem.objects.filter(
-                    batch__teacher=teacher,
-                    batch__status__in=['draft', 'submitted'],
-                    lesson_type='in_person'
-                ).update(teacher_rate=new_rate)
+                _set_open_rows_teacher_rate(teacher, 'in_person', new_rate)
 
             if sends_online:
                 online_rate, _ = resolve_rates(teacher.school, teacher, 'online')
@@ -516,11 +531,7 @@ def teacher_detail(request, pk):
                     lesson_type='online'
                 ).update(teacher_rate=online_rate)
 
-                BatchLessonItem.objects.filter(
-                    batch__teacher=teacher,
-                    batch__status__in=['draft', 'submitted'],
-                    lesson_type='online'
-                ).update(teacher_rate=online_rate)
+                _set_open_rows_teacher_rate(teacher, 'online', online_rate)
 
         serializer = TeacherDetailSerializer(teacher)
         response_data = serializer.data
@@ -1333,11 +1344,7 @@ def management_update_teacher(request, pk):
                 lesson_type='in_person'
             ).update(teacher_rate=teacher.hourly_rate)
 
-            BatchLessonItem.objects.filter(
-                batch__teacher=teacher,
-                batch__status__in=['draft', 'submitted'],
-                lesson_type='in_person'
-            ).update(teacher_rate=teacher.hourly_rate)
+            _set_open_rows_teacher_rate(teacher, 'in_person', teacher.hourly_rate)
 
         # Same record shape as the teacher detail read (MAP-251)
         response_data = TeacherDetailSerializer(teacher).data
