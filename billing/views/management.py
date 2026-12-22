@@ -5,6 +5,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from ..models import Invoice, Lesson, BillableContact, MonthlyInvoiceBatch, BatchLessonItem, BatchRejectionSnapshot, StudentInvoice, RecurringLessonsSchedule, SchoolMonthlyExpenses, PreBillingInvoice, SchoolExpenseItem
@@ -16,7 +17,7 @@ from ..serializers import (
     TrialLessonCreateSerializer
 )
 from ..services.bulk_lesson_items import bulk_update_lesson_items
-from ..services.lesson_rows import follow_schedule_duration, release_lock_on_edit
+from ..services.lesson_rows import SCHOOL_TZ, follow_schedule_duration, release_lock_on_edit
 from ..services.teacher_pay import approved_teacher_pay
 from custom_auth.authentication import release_email, revoke_user_tokens
 from teacher_profiles.instruments import instrument_names
@@ -797,22 +798,33 @@ def reconcile_open_batches_for_student(student, school):
     """
     Re-sync FUTURE-dated, schedule-sourced lesson items for ``student`` in this
     school's still-open (``draft``/``submitted``) teacher batches to match the
-    live, pause-aware projection (``get_scheduled_lessons_data``).
+    live, pause-aware projection (``get_scheduled_lessons_data``). Returns the
+    removed items.
 
-    Called after a pause/resume change so teachers submit accurate invoices:
-    - PAUSE: future items now inside the pause window are no longer projected,
-      so they are DELETED from open batches.
-    - RESUME: future items the schedule projects again (and are missing) are
-      ADDED back to open batches.
+    Called after a schedule edit, a pause and a resume, so teachers submit
+    accurate invoices and the family's draft shows the same lessons:
+    - Future items the schedules no longer project (schedule inactive, moved to
+      another teacher, another day or time, inside a pause window) are DELETED.
+    - Future items the schedules project and that are missing are ADDED.
+
+    The student's open batches (MAP-426) are those of every teacher with an
+    active schedule for the student, and every one that still holds a future
+    schedule-sourced item of the student. The second part cleans a teacher who
+    has no active schedule left: the student's only schedule was set to
+    inactive, or it moved to another teacher.
 
     Boundaries (billing integrity):
     - Only ``draft`` and ``submitted`` batches are touched. ``approved`` batches
       are locked (Lesson records / invoices already exist) and never change
-      (T-26-10).
-    - Only items with ``scheduled_date > today`` are touched. Lessons that have
-      already happened are billable and are never removed or resurrected.
+      (T-26-10). Each batch row is locked before it is written and its status
+      is read under that lock, so a batch approved in the meantime is left
+      alone.
+    - Only items with ``scheduled_date > today`` are touched, today being the
+      school's date. Lessons that have already happened are billable and are
+      never removed or resurrected.
     - Only schedule-sourced items (``recurring_schedule`` set) are deleted;
       manual one-offs are left alone.
+    - All removals run before any addition, in every batch.
 
     Moved items (MAP-263): an item a teacher rescheduled is matched by the
     slot it came from, ``(original_scheduled_date or scheduled_date,
@@ -823,63 +835,71 @@ def reconcile_open_batches_for_student(student, school):
     stands for a lesson slot that has already passed, and those are never
     removed (owner ruling 2026-11-10). Its original slot is never re-added.
     """
-    today = date.today()
-    teacher_ids = list(
-        RecurringLessonsSchedule.objects.filter(
-            student=student, school=school, is_active=True
-        ).values_list('teacher_id', flat=True).distinct()
-    )
-    if not teacher_ids:
-        return
+    today = timezone.localdate(timezone=SCHOOL_TZ)
+    teachers_with_schedule = RecurringLessonsSchedule.objects.filter(
+        student=student, school=school, is_active=True,
+    ).values('teacher_id')
+    batches_with_lessons = BatchLessonItem.objects.filter(
+        student=student, scheduled_date__gt=today, recurring_schedule__isnull=False,
+    ).values('batch_id')
 
-    batches = MonthlyInvoiceBatch.objects.filter(
-        school=school,
-        status__in=['draft', 'submitted'],
-        teacher_id__in=teacher_ids,
-    )
-    for batch in batches:
-        projected = [
-            d for d in batch.get_scheduled_lessons_data()
-            if d['student'].id == student.id and d['scheduled_date'] > today
-        ]
-        projected_keys = {(d['scheduled_date'], d['start_time']) for d in projected}
-
-        # DELETE future, schedule-sourced items the live projection no longer
-        # includes (now inside the pause window).
-        future_items = BatchLessonItem.objects.filter(
-            batch=batch,
-            student=student,
-            scheduled_date__gt=today,
-            recurring_schedule__isnull=False,
+    removed = []
+    with transaction.atomic():
+        batches = list(
+            MonthlyInvoiceBatch.objects.select_for_update()
+            .filter(school=school, status__in=['draft', 'submitted'])
+            .filter(Q(teacher_id__in=teachers_with_schedule) | Q(pk__in=batches_with_lessons))
+            .order_by('pk')
         )
-        for item in future_items:
-            # Moved out of a slot that has already passed (MAP-263): kept,
-            # like the past lesson it stands for.
-            if item.original_scheduled_date is not None and item.original_scheduled_date <= today:
-                continue
-            if _slot_key(item) not in projected_keys:
-                item.delete()
+        projected_by_batch = {}
+        for batch in batches:
+            projected = [
+                d for d in batch.get_scheduled_lessons_data()
+                if d['student'].id == student.id and d['scheduled_date'] > today
+            ]
+            projected_by_batch[batch.pk] = projected
+            projected_keys = {(d['scheduled_date'], d['start_time']) for d in projected}
 
-        # ADD future projected items missing from the batch (resume restores).
-        present_keys = {
-            _slot_key(i)
-            for i in BatchLessonItem.objects.filter(batch=batch, student=student)
-        }
-        for d in projected:
-            if (d['scheduled_date'], d['start_time']) not in present_keys:
-                BatchLessonItem.objects.create(
-                    batch=batch,
-                    student=student,
-                    scheduled_date=d['scheduled_date'],
-                    start_time=d['start_time'],
-                    duration=d['duration'],
-                    lesson_type=d['lesson_type'],
-                    teacher_rate=d['teacher_rate'],
-                    student_rate=d['student_rate'],
-                    status=d['status'],
-                    recurring_schedule=d['recurring_schedule'],
-                    is_one_off=False,
-                )
+            # DELETE future, schedule-sourced items the live projection no
+            # longer includes.
+            future_items = BatchLessonItem.objects.filter(
+                batch=batch,
+                student=student,
+                scheduled_date__gt=today,
+                recurring_schedule__isnull=False,
+            )
+            for item in future_items:
+                # Moved out of a slot that has already passed (MAP-263): kept,
+                # like the past lesson it stands for.
+                if item.original_scheduled_date is not None and item.original_scheduled_date <= today:
+                    continue
+                if _slot_key(item) not in projected_keys:
+                    item.delete()
+                    item.batch = batch
+                    removed.append(item)
+
+        for batch in batches:
+            # ADD future projected items missing from the batch.
+            present_keys = {
+                _slot_key(i)
+                for i in BatchLessonItem.objects.filter(batch=batch, student=student)
+            }
+            for d in projected_by_batch[batch.pk]:
+                if (d['scheduled_date'], d['start_time']) not in present_keys:
+                    BatchLessonItem.objects.create(
+                        batch=batch,
+                        student=student,
+                        scheduled_date=d['scheduled_date'],
+                        start_time=d['start_time'],
+                        duration=d['duration'],
+                        lesson_type=d['lesson_type'],
+                        teacher_rate=d['teacher_rate'],
+                        student_rate=d['student_rate'],
+                        status=d['status'],
+                        recurring_schedule=d['recurring_schedule'],
+                        is_one_off=False,
+                    )
+    return removed
 
 
 @api_view(['POST'])
