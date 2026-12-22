@@ -17,7 +17,11 @@ from ..serializers import (
     TrialLessonCreateSerializer
 )
 from ..services.bulk_lesson_items import bulk_update_lesson_items
-from ..services.lesson_rows import SCHOOL_TZ, follow_schedule_duration, release_lock_on_edit
+from ..services.lesson_rows import (
+    SCHOOL_TZ, follow_schedule_duration, follow_schedule_type, land_moved_lessons,
+    lock_student_drafts, release_lock_on_edit, store_draft_amounts,
+)
+from ..services.rates import resolve_rates
 from ..services.teacher_pay import approved_teacher_pay
 from custom_auth.authentication import release_email, revoke_user_tokens
 from teacher_profiles.instruments import instrument_names
@@ -719,6 +723,24 @@ def student_recurring_schedules(request, student_id):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+def _rates_after_edit(schedule, changes):
+    """
+    The rates a schedule edit sets (MAP-426). A new lesson type gets the
+    current rates for that type and teacher. A new teacher alone gets that
+    teacher's pay rate; the student price stays (owner ruling 2026-12-22).
+    Any other edit leaves the schedule's rates alone.
+    """
+    lesson_type = changes.get('lesson_type', schedule.lesson_type)
+    teacher = changes.get('teacher', schedule.teacher)
+    if lesson_type != schedule.lesson_type:
+        teacher_rate, student_rate = resolve_rates(schedule.school, teacher, lesson_type)
+        return {'teacher_rate': teacher_rate, 'student_rate': student_rate}
+    if teacher.pk != schedule.teacher_id:
+        teacher_rate, _ = resolve_rates(schedule.school, teacher, lesson_type)
+        return {'teacher_rate': teacher_rate}
+    return {}
+
+
 @api_view(['GET', 'PUT', 'DELETE'])
 @management_required
 def recurring_schedule_detail(request, student_id, schedule_id):
@@ -748,16 +770,34 @@ def recurring_schedule_detail(request, student_id, schedule_id):
                     'error': 'Teacher must be assigned to student'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-        old_duration = schedule.duration
-        serializer = RecurringScheduleSerializer(schedule, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
+        # One transaction (MAP-426): the schedule and its future lessons change
+        # together or not at all. Lock order: the schedule, the student's draft
+        # family invoices, the Monthly Invoices, then rows. Skip, Restore and
+        # Send take the invoice first too.
+        with transaction.atomic():
+            schedule = RecurringLessonsSchedule.objects.select_for_update().get(pk=schedule.pk)
+            drafts = lock_student_drafts(student, request.user.school)
+            old_duration, old_type = schedule.duration, schedule.lesson_type
+            old_rates = (schedule.teacher_rate, schedule.student_rate)
+            old_teacher_id = schedule.teacher_id
+            serializer = RecurringScheduleSerializer(schedule, data=request.data, partial=True)
+            if not serializer.is_valid():
+                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            serializer.save(**_rates_after_edit(schedule, serializer.validated_data))
+            # Open months lose what the schedule no longer projects (inactive,
+            # another teacher, day, time, interval_weeks) and gain what it now
+            # does. This locks the months, so the follows below run on months
+            # that cannot be approved before the commit.
+            removed = reconcile_open_batches_for_student(student, request.user.school)
+            follow_schedule_type(schedule, old_type, *old_rates)
             follow_schedule_duration(schedule, old_duration)
-            # An edit that narrows the projection (day, time, interval_weeks — MAP-208)
-            # must leave open teacher batches too; the teacher batch sync only ever adds.
-            reconcile_open_batches_for_student(student, request.user.school)
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            if schedule.teacher_id != old_teacher_id and schedule.is_active:
+                land_moved_lessons(
+                    schedule,
+                    [item for item in removed if item.recurring_schedule_id == schedule.pk],
+                )
+            store_draft_amounts(drafts)
+        return Response(serializer.data)
 
     elif request.method == 'DELETE':
         # BatchLessonItem.recurring_schedule is SET_NULL: deleting the schedule
@@ -770,7 +810,7 @@ def recurring_schedule_detail(request, student_id, schedule_id):
         # active while it runs, so it would delete nothing. A lesson moved out
         # of a slot that has already passed stays too, like the past lesson it
         # stands for (MAP-263).
-        today = date.today()
+        today = timezone.localdate(timezone=SCHOOL_TZ)
         BatchLessonItem.objects.filter(
             recurring_schedule=schedule,
             batch__status__in=['draft', 'submitted'],
