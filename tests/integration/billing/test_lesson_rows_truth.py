@@ -198,6 +198,29 @@ class World:
         assert response.status_code in (200, 201), response.data
         return response.data
 
+    # schedule edits (MAP-426)
+    def add_teacher(self, tag):
+        """A second teacher of the student, paid more than the first for both lesson types."""
+        teacher = User.objects.create_user(
+            email=f'{tag}@rows.test', password='x', user_type='teacher',
+            first_name=tag.title(), last_name='Teacher', school=self.school, is_approved=True,
+            hourly_rate=self.teacher.hourly_rate + 5,
+            online_hourly_rate=self.teacher_rate + 5,
+        )
+        self.student.assigned_teachers.add(teacher)
+        return teacher
+
+    def schedule_url(self, schedule):
+        return reverse(
+            'recurring_schedule_detail',
+            kwargs={'student_id': schedule.student_id, 'schedule_id': schedule.pk},
+        )
+
+    def edit_schedule(self, schedule, **body):
+        response = self.mgmt.put(self.schedule_url(schedule), body, format='json')
+        assert response.status_code == 200, response.data
+        return response.data
+
 
 @pytest.fixture
 def world(school, school_settings, teacher_user, management_user):
@@ -954,3 +977,383 @@ def test_draft_made_from_lesson_records_converts_on_generate(world):
 
     assert not draft.lessons.exists()
     assert [line['id'] for line in world.open(draft)['lessons']] == [row.pk]
+
+
+# ---------------------------------------------------------------------------
+# Schedule edits reach unbilled future lessons (MAP-426)
+# ---------------------------------------------------------------------------
+
+AFTER = _shift(THIS, 2)
+
+
+def _stop(world, schedule):
+    world.edit_schedule(schedule, is_active=False)
+
+
+def _move_teacher(world, schedule):
+    world.edit_schedule(schedule, teacher=world.add_teacher('second').pk)
+
+
+def _change_type(world, schedule):
+    world.edit_schedule(schedule, lesson_type='in_person')
+
+
+EDITS = {'inactive': _stop, 'teacher': _move_teacher, 'type': _change_type}
+
+
+def _row_facts(rows):
+    return [
+        (r.pk, r.batch_id, r.scheduled_date, r.start_time, r.lesson_type, r.duration,
+         r.teacher_rate, r.student_rate, r.status, r.cancellation_reason, r.billing_excluded)
+        for r in rows
+    ]
+
+
+def _draft_amounts(world, invoice):
+    """
+    The draft's amount as the list, the invoice page and the record give it.
+    The list is read first: it never adds rows, so it shows what the edit left.
+    """
+    listed = world.mgmt.get(
+        reverse('management_pre_billing_list'),
+        {'month': invoice.period_start.month, 'year': invoice.period_start.year},
+    )
+    assert listed.status_code == 200, listed.data
+    on_list = next(entry for entry in listed.data if entry['id'] == invoice.pk)
+    page = world.open(invoice)
+    invoice.refresh_from_db()
+    return Decimal(on_list['amount']), Decimal(page['amount']), invoice.amount
+
+
+def test_only_schedule_set_inactive_removes_future_open_lessons(world):
+    schedule = world.weekly(start=LAST)
+    world.open_month_as_teacher(LAST)
+    world.open_month_as_teacher(THIS)
+    draft = world.draft()
+    today = timezone.localdate(timezone=lesson_rows.SCHOOL_TZ)
+    held_last = _row_facts(world.rows(LAST))
+    held_this = _row_facts(r for r in world.rows(THIS) if r.scheduled_date <= today)
+    assert held_last and world.rows()
+
+    world.edit_schedule(schedule, is_active=False)
+
+    assert world.rows() == []
+    assert _row_facts(world.rows(LAST)) == held_last
+    assert _row_facts(world.rows(THIS)) == held_this
+    assert set(_draft_amounts(world, draft)) == {Decimal('0.00')}
+    assert world.open(draft)['lessons'] == []
+
+
+@pytest.mark.parametrize('new_teacher_has_month', [True, False])
+def test_schedule_moved_to_another_teacher_moves_future_lessons_once(
+    world, new_teacher_has_month,
+):
+    schedule = world.weekly()
+    draft = world.draft()
+    dates = [r.scheduled_date for r in world.rows()]
+    before = _draft_amounts(world, draft)
+    other = world.add_teacher('second')
+    if new_teacher_has_month:
+        MonthlyInvoiceBatch.objects.create(
+            teacher=other, school=world.school, month=NEXT.month, year=NEXT.year)
+
+    world.edit_schedule(schedule, teacher=other.pk)
+
+    rows = world.rows()
+    assert [r.scheduled_date for r in rows] == dates
+    assert {r.batch.teacher_id for r in rows} == {other.pk}
+    assert not BatchLessonItem.objects.filter(
+        batch__teacher=world.teacher, student=world.student).exists()
+    assert _draft_amounts(world, draft) == before
+    assert set(before) == {len(dates) * world.rate}
+    assert {line['teacher_name'] for line in world.open(draft)['lessons']} == {
+        other.get_full_name()}
+
+
+def test_lesson_type_change_reprices_schedule_and_future_open_lessons(world, school_settings):
+    schedule = world.weekly(start=LAST)
+    world.open_month_as_teacher(LAST)
+    draft = world.draft()
+    held = _row_facts(world.rows(LAST))
+    in_person = (world.teacher.hourly_rate, school_settings.inperson_student_rate)
+    assert held and in_person[0] != world.teacher_rate and in_person[1] != world.rate
+
+    body = world.edit_schedule(schedule, lesson_type='in_person')
+
+    schedule.refresh_from_db()
+    assert (schedule.lesson_type, schedule.teacher_rate, schedule.student_rate) == (
+        'in_person', *in_person)
+    assert (Decimal(body['teacher_rate']), Decimal(body['student_rate'])) == in_person
+    rows = world.rows()
+    assert rows and {(r.lesson_type, r.teacher_rate, r.student_rate) for r in rows} == {
+        ('in_person', *in_person)}
+    assert {r.calculate_teacher_payment() for r in rows} == {in_person[0] * schedule.duration}
+    assert set(_draft_amounts(world, draft)) == {len(rows) * in_person[1]}
+    view = world.open(draft)
+    assert {Decimal(line['student_rate']) for line in view['lessons']} == {in_person[1]}
+    assert Decimal(view['amount']) == sum(Decimal(line['charge']) for line in view['lessons'])
+    assert _row_facts(world.rows(LAST)) == held
+
+
+@pytest.mark.parametrize('field', ['lesson_type', 'teacher_rate', 'student_rate'])
+def test_lesson_type_change_keeps_hand_edited_lesson(world, school_settings, field):
+    schedule = world.weekly()
+    world.draft()
+    edited, *others = world.rows()
+    by_hand = {
+        'lesson_type': 'in_person',
+        'teacher_rate': edited.teacher_rate + 1,
+        'student_rate': edited.student_rate + 1,
+    }
+    setattr(edited, field, by_hand[field])
+    edited.save()
+    kept = (edited.lesson_type, edited.teacher_rate, edited.student_rate)
+
+    world.edit_schedule(schedule, lesson_type='in_person')
+
+    edited.refresh_from_db()
+    assert (edited.lesson_type, edited.teacher_rate, edited.student_rate) == kept
+    assert others and {
+        (r.lesson_type, r.teacher_rate, r.student_rate) for r in world.rows() if r.pk != edited.pk
+    } == {('in_person', world.teacher.hourly_rate, school_settings.inperson_student_rate)}
+
+
+def test_schedule_edit_without_type_change_keeps_locked_rates(world, school_settings):
+    schedule = world.weekly()
+    world.draft()
+    locked = (schedule.teacher_rate, schedule.student_rate)
+    # The school's prices moved on after the schedule was made.
+    school_settings.online_teacher_rate += 5
+    school_settings.online_student_rate += 5
+    school_settings.save()
+
+    # The edit form sends every field, the unchanged lesson type included.
+    body = world.edit_schedule(
+        schedule, teacher=world.teacher.pk, lesson_type='online', day_of_week=2,
+        start_time='15:00', duration='1.50', interval_weeks=1, is_active=True,
+        start_date=NEXT.isoformat(), end_date=None,
+    )
+
+    schedule.refresh_from_db()
+    assert (schedule.teacher_rate, schedule.student_rate) == locked
+    assert (Decimal(body['teacher_rate']), Decimal(body['student_rate'])) == locked
+    rows = world.rows()
+    assert rows and {r.scheduled_date.weekday() for r in rows} == {2}
+    assert {(r.teacher_rate, r.student_rate) for r in rows} == {locked}
+
+
+@pytest.mark.parametrize('issued', ['sent', 'adjusted', 'paid'])
+@pytest.mark.parametrize('edit', EDITS)
+def test_schedule_edits_never_touch_approved_months_or_issued_invoices(world, edit, issued):
+    schedule = world.weekly()
+    world.open_month_as_teacher(NEXT)
+    world.open_month_as_teacher(AFTER)
+    lines = [lesson_rows.row_line(row) for row in world.rows()]
+    invoice = world.invoice(NEXT, issued, len(lines) * world.rate, issued_items=lines)
+    world.month(NEXT, 'approved')
+    approved = _row_facts(world.rows())
+    still_open = _row_facts(world.rows(AFTER))
+    assert approved and still_open
+
+    EDITS[edit](world, schedule)
+
+    assert _row_facts(world.rows()) == approved
+    assert _row_facts(world.rows(AFTER)) != still_open
+    record = PreBillingInvoice.objects.get(pk=invoice.pk)
+    assert (record.status, record.amount, record.issued_items) == (issued, invoice.amount, lines)
+    view = world.open(record)
+    assert view['lessons'] == lines
+    assert Decimal(view['amount']) == invoice.amount
+
+
+@pytest.mark.parametrize('edit', EDITS)
+def test_one_off_and_moved_lesson_survive_each_schedule_edit(world, edit):
+    schedule = world.weekly()
+    world.draft()
+    one_off = world.row(NEXT, day=28, start_time=time(9, 0))
+    # A lesson of this schedule moved out of a slot that has already passed (MAP-263).
+    moved = world.row(
+        NEXT, day=27, start_time=time(16, 0), recurring_schedule=schedule, is_one_off=False,
+        original_scheduled_date=LAST.replace(day=10), original_start_time=time(15, 0),
+    )
+    kept = _row_facts([one_off, moved])
+
+    EDITS[edit](world, schedule)
+
+    assert _row_facts(
+        BatchLessonItem.objects.filter(pk__in=[one_off.pk, moved.pk]).order_by('pk')) == kept
+
+
+def test_skipped_lesson_takes_new_type_and_restore_bills_the_new_price(world, school_settings):
+    schedule = world.weekly()
+    draft = world.draft()
+    row = world.rows()[0]
+    assert world.toggle('skip', draft, row).status_code == 200
+
+    world.edit_schedule(schedule, lesson_type='in_person')
+
+    row.refresh_from_db()
+    assert row.billing_excluded is True
+    assert (row.lesson_type, row.student_rate) == (
+        'in_person', school_settings.inperson_student_rate)
+    restored = world.toggle('restore', draft, row)
+    assert restored.status_code == 200, restored.data
+    line = next(line for line in restored.data['lessons'] if line['id'] == row.pk)
+    assert Decimal(line['student_rate']) == school_settings.inperson_student_rate
+
+
+@pytest.mark.parametrize('mark', ['skip', 'cancelled', 'teacher_cancelled', 'waived', 'forfeited'])
+def test_teacher_move_keeps_a_skipped_lesson_skipped(world, school_settings, mark):
+    """Owner ruling 2026-12-22: same date and time, so the lesson stays as it was marked."""
+    school_settings.waive_limit_enabled = True
+    school_settings.save()
+    schedule = world.weekly()
+    draft = world.draft()
+    first = world.rows()[0]
+    if mark == 'skip':
+        assert world.toggle('skip', draft, first).status_code == 200
+    else:
+        first.status, first.cancellation_reason = mark, 'Family away'
+        first.save()
+        world.generate()
+    first.refresh_from_db()
+    marked = (first.status, first.cancellation_reason, first.billing_excluded)
+    before = _draft_amounts(world, draft)
+    used = get_waive_usage(world.student, world.school, on_date=first.scheduled_date)['used']
+    assert used == (1 if mark == 'waived' else 0)
+    other = world.add_teacher('second')
+
+    world.edit_schedule(schedule, teacher=other.pk)
+
+    landed = BatchLessonItem.objects.get(
+        batch__teacher=other, student=world.student,
+        scheduled_date=first.scheduled_date, start_time=first.start_time,
+    )
+    assert (landed.status, landed.cancellation_reason, landed.billing_excluded) == marked
+    assert not BatchLessonItem.objects.filter(pk=first.pk).exists()
+    assert _draft_amounts(world, draft) == before
+    assert get_waive_usage(
+        world.student, world.school, on_date=first.scheduled_date)['used'] == used
+    if mark == 'skip':
+        assert world.toggle('restore', draft, landed).status_code == 200
+        landed.refresh_from_db()
+        assert (landed.status, landed.billing_excluded) == ('confirmed', False)
+
+
+def test_day_change_bills_the_new_lesson_where_one_was_skipped(world):
+    """Owner ruling 2026-12-22: another day or time is a new lesson."""
+    schedule = world.weekly()
+    draft = world.draft()
+    assert world.toggle('skip', draft, world.rows()[0]).status_code == 200
+
+    world.edit_schedule(schedule, day_of_week=2)
+
+    rows = world.rows()
+    assert rows and {
+        (r.scheduled_date.weekday(), r.status, r.billing_excluded) for r in rows
+    } == {(2, 'confirmed', False)}
+    assert set(_draft_amounts(world, draft)) == {len(rows) * world.rate}
+    assert world.open(draft)['excluded_lessons'] == []
+
+
+def test_teacher_move_pays_new_teacher_rate_and_keeps_student_price(world, school_settings):
+    """Owner ruling 2026-12-22."""
+    schedule = world.weekly()
+    world.draft()
+    # The school's price moved on after the schedule was made.
+    school_settings.online_student_rate += 5
+    school_settings.save()
+    other = world.add_teacher('second')
+    expected = (other.online_hourly_rate, world.rate)
+    assert expected[0] != world.teacher_rate
+
+    body = world.edit_schedule(schedule, teacher=other.pk)
+
+    schedule.refresh_from_db()
+    assert (schedule.teacher_rate, schedule.student_rate) == expected
+    assert (Decimal(body['teacher_rate']), Decimal(body['student_rate'])) == expected
+    rows = world.rows()
+    assert rows and {(r.teacher_rate, r.student_rate) for r in rows} == {expected}
+
+
+def test_one_put_changing_type_teacher_length_and_day_lands_once(world, school_settings):
+    schedule = world.weekly()
+    draft = world.draft()
+    other = world.add_teacher('second')
+    length = Decimal('1.50')
+
+    world.edit_schedule(
+        schedule, lesson_type='in_person', teacher=other.pk, duration=str(length), day_of_week=2)
+
+    schedule.refresh_from_db()
+    rows = world.rows()
+    price = school_settings.inperson_student_rate
+    assert rows and [r.scheduled_date for r in rows] == schedule.generate_lessons_for_month(
+        NEXT.year, NEXT.month)
+    assert {
+        (r.batch.teacher_id, r.lesson_type, r.duration, r.teacher_rate, r.student_rate)
+        for r in rows
+    } == {(other.pk, 'in_person', length, other.hourly_rate, price)}
+    assert set(_draft_amounts(world, draft)) == {len(rows) * price * length}
+
+
+def test_failed_schedule_edit_changes_nothing(world):
+    """The schedule and its lessons change in one transaction, or not at all."""
+    schedule = world.weekly()
+    world.draft()
+    rows = _row_facts(world.rows())
+
+    with mock.patch(
+        'billing.views.management.follow_schedule_duration', side_effect=RuntimeError('stopped'),
+    ):
+        with pytest.raises(RuntimeError):
+            world.mgmt.put(
+                world.schedule_url(schedule),
+                {'lesson_type': 'in_person', 'is_active': False}, format='json')
+
+    saved = RecurringLessonsSchedule.objects.get(pk=schedule.pk)
+    assert (saved.lesson_type, saved.is_active, saved.teacher_rate, saved.student_rate) == (
+        schedule.lesson_type, True, schedule.teacher_rate, schedule.student_rate)
+    assert rows and _row_facts(world.rows()) == rows
+
+
+@pytest.mark.django_db(transaction=True)
+def test_month_approved_while_schedule_edit_waits_is_left_alone(world):
+    """A month approved between the edit's read and its write does not change."""
+    schedule = world.weekly()
+    world.draft()
+    batch = world.month(NEXT, 'submitted')
+    rows = _row_facts(world.rows())
+    holding, release = threading.Event(), threading.Event()
+    errors = []
+
+    def approve_and_hold():
+        try:
+            with transaction.atomic():
+                held = MonthlyInvoiceBatch.objects.select_for_update().get(pk=batch.pk)
+                held.status = 'approved'
+                held.save()
+                holding.set()
+                release.wait(timeout=30)
+        except Exception as exc:  # noqa: BLE001 — surfaced in the assertion below
+            errors.append(repr(exc))
+        finally:
+            connection.close()
+
+    approval = threading.Thread(target=approve_and_hold)
+    approval.start()
+    assert holding.wait(timeout=30)
+    # The edit waits for the month; the approval commits one second later.
+    timer = threading.Timer(1.0, release.set)
+    timer.start()
+    try:
+        world.edit_schedule(schedule, is_active=False)
+    finally:
+        release.set()
+        timer.cancel()
+        approval.join()
+
+    assert errors == []
+    assert MonthlyInvoiceBatch.objects.get(pk=batch.pk).status == 'approved'
+    assert rows and _row_facts(world.rows()) == rows
+    assert RecurringLessonsSchedule.objects.get(pk=schedule.pk).is_active is False
