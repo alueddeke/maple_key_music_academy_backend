@@ -401,14 +401,20 @@ def _move_old_skips_to_rows(student, school, period_start):
             invoice = PreBillingInvoice.objects.select_for_update().get(pk=pk)
             if not invoice.excluded_dates or invoice.status == 'sending':
                 continue
-            rows = list(
-                _month_rows(
-                    student, school, invoice.period_start.year, invoice.period_start.month,
-                ).filter(
-                    scheduled_date__in=invoice.excluded_dates,
-                    recurring_schedule__isnull=False,
-                )
+            skipped = _month_rows(
+                student, school, invoice.period_start.year, invoice.period_start.month,
+            ).filter(
+                scheduled_date__in=invoice.excluded_dates,
+                recurring_schedule__isnull=False,
             )
+            # The rows' Monthly Invoices are locked before the rows are read
+            # (MAP-439): a month being approved is seen as approved, or its
+            # approval waits and reads the rows as they are left here.
+            list(
+                MonthlyInvoiceBatch.objects.select_for_update()
+                .filter(pk__in=skipped.values('batch_id')).order_by('pk')
+            )
+            rows = list(skipped)
             for row in rows:
                 if row.status in ('confirmed', 'completed') and row.batch.status != 'approved':
                     _lock_row(row)
@@ -475,16 +481,19 @@ def _unlock_row(row):
 
 
 def _row_for_toggle(invoice, lesson_id, lesson_date, missing_error):
-    """The named row, locked: this student, school, month and date."""
-    row = (
-        _month_rows(
-            invoice.student, invoice.school,
-            invoice.period_start.year, invoice.period_start.month,
-        )
-        .select_for_update(of=('self', 'batch'))
-        .filter(pk=lesson_id, scheduled_date=lesson_date)
-        .first()
-    )
+    """
+    The named row, locked: this student, school, month and date.
+
+    Its Monthly Invoice is locked first, then the row (MAP-439), the order the
+    approval takes them in. Row first would stop an approval that holds the
+    month and waits for this row, while this waits for the month.
+    """
+    named = _month_rows(
+        invoice.student, invoice.school,
+        invoice.period_start.year, invoice.period_start.month,
+    ).filter(pk=lesson_id, scheduled_date=lesson_date)
+    list(MonthlyInvoiceBatch.objects.select_for_update().filter(pk__in=named.values('batch_id')))
+    row = named.select_for_update(of=('self',)).first()
     if row is None:
         raise LessonToggleError(missing_error)
     return row

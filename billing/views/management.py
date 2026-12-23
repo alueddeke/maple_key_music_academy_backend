@@ -439,6 +439,25 @@ def _parse_rate(raw, field_name, label):
     return value, None
 
 
+def _set_open_rows_teacher_rate(teacher, lesson_type, rate):
+    """
+    Give the teacher's rows of this lesson type in open (draft/submitted)
+    Monthly Invoices the rate. The months are locked first and only their rows
+    are written (MAP-439): a month that is approved while this waits is no
+    longer in the list, so its rows keep the rate its lessons were recorded
+    with, and an approval that starts now waits and reads the new rate.
+    """
+    with transaction.atomic():
+        open_months = list(
+            MonthlyInvoiceBatch.objects.select_for_update()
+            .filter(teacher=teacher, status__in=['draft', 'submitted'])
+            .order_by('pk')
+        )
+        BatchLessonItem.objects.filter(
+            batch__in=open_months, lesson_type=lesson_type,
+        ).update(teacher_rate=rate)
+
+
 @api_view(['GET', 'PATCH'])
 @management_required
 def teacher_detail(request, pk):
@@ -502,11 +521,7 @@ def teacher_detail(request, pk):
                 ).update(teacher_rate=new_rate)
 
                 # Update lesson items in open (draft/submitted) batches
-                BatchLessonItem.objects.filter(
-                    batch__teacher=teacher,
-                    batch__status__in=['draft', 'submitted'],
-                    lesson_type='in_person'
-                ).update(teacher_rate=new_rate)
+                _set_open_rows_teacher_rate(teacher, 'in_person', new_rate)
 
             if sends_online:
                 online_rate, _ = resolve_rates(teacher.school, teacher, 'online')
@@ -516,11 +531,7 @@ def teacher_detail(request, pk):
                     lesson_type='online'
                 ).update(teacher_rate=online_rate)
 
-                BatchLessonItem.objects.filter(
-                    batch__teacher=teacher,
-                    batch__status__in=['draft', 'submitted'],
-                    lesson_type='online'
-                ).update(teacher_rate=online_rate)
+                _set_open_rows_teacher_rate(teacher, 'online', online_rate)
 
         serializer = TeacherDetailSerializer(teacher)
         response_data = serializer.data
@@ -810,13 +821,32 @@ def recurring_schedule_detail(request, student_id, schedule_id):
         # active while it runs, so it would delete nothing. A lesson moved out
         # of a slot that has already passed stays too, like the past lesson it
         # stands for (MAP-263).
+        #
+        # One transaction (MAP-439), in the order of the PUT above: the
+        # schedule, the Monthly Invoices, then rows. The open months that hold
+        # these items are locked and only their items are removed: a month
+        # that is approved while this waits is no longer in the list and keeps
+        # every lesson it was approved with.
         today = timezone.localdate(timezone=SCHOOL_TZ)
-        BatchLessonItem.objects.filter(
-            recurring_schedule=schedule,
-            batch__status__in=['draft', 'submitted'],
-            scheduled_date__gt=today,
-        ).exclude(original_scheduled_date__lte=today).delete()
-        schedule.delete()
+        with transaction.atomic():
+            try:
+                schedule = (
+                    RecurringLessonsSchedule.objects.select_for_update(no_key=True)
+                    .get(pk=schedule.pk)
+                )
+            except RecurringLessonsSchedule.DoesNotExist:
+                return Response({'error': 'Schedule not found'}, status=status.HTTP_404_NOT_FOUND)
+            future_items = BatchLessonItem.objects.filter(
+                recurring_schedule=schedule,
+                scheduled_date__gt=today,
+            ).exclude(original_scheduled_date__lte=today)
+            open_months = list(
+                MonthlyInvoiceBatch.objects.select_for_update()
+                .filter(status__in=['draft', 'submitted'], pk__in=future_items.values('batch_id'))
+                .order_by('pk')
+            )
+            future_items.filter(batch__in=open_months).delete()
+            schedule.delete()
         return Response({
             'message': 'Recurring schedule deleted successfully'
         }, status=status.HTTP_200_OK)
@@ -1122,26 +1152,35 @@ def management_student_trial_lesson(request, student_id):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     # POST
+    def validate():
+        """(validated data, None), or (None, the 400 for this body) as things stand now."""
+        serializer = TrialLessonCreateSerializer(
+            data=request.data, context={'request': request, 'student': student}
+        )
+        if serializer.is_valid():
+            return serializer.validated_data, None
+        errors = serializer.errors
+        if 'error' in errors and 'fields' not in errors:
+            # validate() raised {'error': msg}; DRF list-wraps it. Flatten to the
+            # fixed wire body.
+            errors = {'error': str(errors['error'][0])}
+        return None, Response(errors, status=status.HTTP_400_BAD_REQUEST)
+
     with transaction.atomic():
         # Serialise concurrent POSTs for the same student: lock the student row
-        # (SELECT ... FOR UPDATE on custom_auth_user). Locking the student's
+        # (SELECT ... FOR NO KEY UPDATE on custom_auth_user). Locking the student's
         # existing trial items would lock nothing on a first POST, so two
         # concurrent first POSTs would both create. The second request blocks
         # here until the first commits, then fails the per-teacher check in
         # validate() (MAP-299).
-        student = User.objects.select_for_update().get(pk=student.pk)
-        serializer = TrialLessonCreateSerializer(
-            data=request.data, context={'request': request, 'student': student}
-        )
-        if not serializer.is_valid():
-            errors = serializer.errors
-            if 'error' in errors and 'fields' not in errors:
-                # validate() raised {'error': msg}; DRF list-wraps it. Flatten to the
-                # fixed wire body.
-                return Response({'error': str(errors['error'][0])}, status=status.HTTP_400_BAD_REQUEST)
-            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
-
-        data = serializer.validated_data
+        # NO KEY (MAP-439): this request goes on to wait for Monthly Invoices,
+        # and whoever holds one (an approval, a month being opened) writes
+        # rows that point at this student. A full row lock here would stop
+        # their commit while this waits for them.
+        student = User.objects.select_for_update(no_key=True).get(pk=student.pk)
+        data, refused = validate()
+        if refused:
+            return refused
         teacher = data['teacher']
         lesson_date = data['date']
 
@@ -1154,6 +1193,23 @@ def management_student_trial_lesson(request, student_id):
             defaults={'status': 'draft'},
         )
 
+        # MAP-439: the trial's month and this teacher's open months are locked
+        # before a row of them is written, and the body is validated again
+        # under the locks. A month approved while this waited is not in
+        # open_months, so its rows are left alone, and the request gets the
+        # answer it would get for that approved month.
+        locked_months = list(
+            MonthlyInvoiceBatch.objects.select_for_update()
+            .filter(Q(pk=batch.pk) | Q(teacher=teacher, status__in=['draft', 'submitted']))
+            .order_by('pk')
+        )
+        open_months = [month for month in locked_months if month.status in ('draft', 'submitted')]
+        data, refused = validate()
+        if refused:
+            # Nothing of this request is kept, a month created above included.
+            transaction.set_rollback(True)
+            return refused
+
         teacher_rate, student_rate = resolve_rates(
             request.user.school, teacher, data['lesson_type']
         )
@@ -1165,8 +1221,7 @@ def management_student_trial_lesson(request, student_id):
         BatchLessonItem.objects.filter(
             student=student,
             status='trial',
-            batch__teacher=teacher,
-            batch__status__in=['draft', 'submitted'],
+            batch__in=open_months,
         ).exclude(recurring_schedule__isnull=True, is_one_off=False).update(status='confirmed')
 
         # BatchLessonItem.save() auto-trial rule (zero history -> 'trial') agrees with
@@ -1308,11 +1363,7 @@ def management_update_teacher(request, pk):
                 lesson_type='in_person'
             ).update(teacher_rate=teacher.hourly_rate)
 
-            BatchLessonItem.objects.filter(
-                batch__teacher=teacher,
-                batch__status__in=['draft', 'submitted'],
-                lesson_type='in_person'
-            ).update(teacher_rate=teacher.hourly_rate)
+            _set_open_rows_teacher_rate(teacher, 'in_person', teacher.hourly_rate)
 
         # Same record shape as the teacher detail read (MAP-251)
         response_data = TeacherDetailSerializer(teacher).data
@@ -1713,14 +1764,19 @@ def management_batch_detail(request, batch_id):
 @api_view(['PATCH'])
 @permission_classes([IsAuthenticated])
 @management_required
+@transaction.atomic
 def management_edit_lesson_notes(request, batch_id, item_id):
     """
     Edit teacher notes for a specific lesson item in a batch.
     Management can fix minor typos before approving.
     Only allowed for batches in 'submitted' status.
+
+    One transaction with the batch locked (MAP-439): the status is read under
+    the lock, so the edit lands before an approval reads the item, or waits
+    for the approval and is refused.
     """
     try:
-        batch = MonthlyInvoiceBatch.objects.get(
+        batch = MonthlyInvoiceBatch.objects.select_for_update().get(
             id=batch_id,
             school=request.user.school
         )
@@ -1774,14 +1830,16 @@ BULK_ALLOWED_STATUSES = [
 @api_view(['PUT'])
 @permission_classes([IsAuthenticated])
 @management_required
+@transaction.atomic
 def management_batch_lesson_items_bulk(request, batch_id):
     """
     PUT: one status + one note on many items of a submitted batch (MAP-176).
     All-or-nothing; body and responses in billing/services/bulk_lesson_items.py.
     No waive-limit conversion: management edits are the override (MAP-101).
+    One transaction with the batch locked, like the single edit (MAP-439).
     """
     try:
-        batch = MonthlyInvoiceBatch.objects.get(
+        batch = MonthlyInvoiceBatch.objects.select_for_update().get(
             id=batch_id,
             school=request.user.school
         )
@@ -1812,13 +1870,21 @@ def management_approve_batch(request, batch_id):
     """
     Approve batch and generate Helcim CSV (atomic operation).
 
-    Steps:
-    1. Validate all students have complete billable contact data
-    2. Generate StudentInvoice records for each student (completed lessons only)
-    3. Mark batch as approved
-    4. Generate and return Helcim CSV file
+    Steps, all in one transaction:
+    1. Lock the batch and check again that it is still submitted (MAP-439)
+    2. Validate all students have complete billable contact data
+    3. Generate StudentInvoice records for each student (completed lessons only)
+    4. Mark batch as approved
+    5. Generate and return Helcim CSV file
 
     If any step fails, entire transaction is rolled back.
+
+    The batch lock comes first, before any row is read. Skip and Restore, the
+    Invoice Review edits, the trial lesson, the teacher rate apply and a
+    schedule edit, delete, pause or resume lock the batch before they write
+    its rows: each finishes before the rows are read here, or waits and then
+    finds the month approved. Of two approvals at once, the second waits and
+    gets the 400 below.
     """
     from django.db import transaction
     from ..models import StudentInvoice, SchoolSettings, StudentCreditAccount, PreBillingInvoice
@@ -1841,23 +1907,36 @@ def management_approve_batch(request, batch_id):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    # VALIDATION PHASE: Check billable contacts before starting transaction
-    validation_errors = validate_batch_billable_contacts(batch)
-    if validation_errors:
-        return Response(
-            {
-                'error': 'Cannot approve batch - incomplete student data',
-                'validation_errors': validation_errors
-            },
-            status=status.HTTP_400_BAD_REQUEST
-        )
-
     # Get school settings for payment terms
     school_settings = SchoolSettings.get_settings_for_school(batch.school)
 
     try:
         with transaction.atomic():
             from decimal import Decimal
+
+            # MAP-439: the read above took no lock. Lock the batch and check
+            # again; everything below uses the locked record.
+            try:
+                batch = MonthlyInvoiceBatch.objects.select_for_update().get(pk=batch.pk)
+            except MonthlyInvoiceBatch.DoesNotExist:
+                return Response({'error': 'Batch not found'}, status=status.HTTP_404_NOT_FOUND)
+            if batch.status != 'submitted':
+                return Response(
+                    {'error': 'Batch must be in submitted status'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # VALIDATION PHASE: check billable contacts, under the lock so the
+            # students checked are those of the rows charged below.
+            validation_errors = validate_batch_billable_contacts(batch)
+            if validation_errors:
+                return Response(
+                    {
+                        'error': 'Cannot approve batch - incomplete student data',
+                        'validation_errors': validation_errors
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
             # Group billable items by student (cancelled items skipped entirely).
             # 'confirmed' and 'completed' are both billable in the pre-billing model —
