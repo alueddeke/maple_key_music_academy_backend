@@ -321,7 +321,8 @@ def test_email_failure_recorded_and_recoverable_via_resend(
     assert invoice.email_sent is True
     assert invoice.email_error == ''
     # Resend reuses the stored payment token — same hosted-payment URL
-    assert 'tok-abc' in mock_send.call_args[0][6]
+    (emailed,) = mock_send.call_args.args[0].children
+    assert 'tok-abc' in emailed.payment_url
 
 
 @pytest.mark.django_db

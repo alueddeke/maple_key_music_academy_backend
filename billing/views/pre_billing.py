@@ -51,8 +51,8 @@ from ..services.invoice_sending import (
     InvoiceSendConflict,
     credit_discount as _credit_discount,
     helcim_invoice_number as _helcim_invoice_number,
-    issued_lesson_dates as _issued_lesson_dates,
     issued_line_items as _issued_line_items,
+    one_child_email as _one_child_email,
     projected_items as _projected_items,
     send_single_invoice as _send_single_invoice,
 )
@@ -745,9 +745,6 @@ def management_pre_billing_remove_lesson(request, invoice_id):
             )
         logger.warning('replacement %s adopted after create error for invoice %s: %s', replacement_number, invoice.id, e)
 
-    # Step 8: Build payment URL from subdomain + new token (per-school subdomain wins)
-    payment_url = payment_page_url(helcim_response['token'], school)
-
     # Step 9: Minimal transaction.atomic for ALL DB writes (T-19-04-06). From
     # here the DB points at the invoice the parent should pay.
     with transaction.atomic():
@@ -791,22 +788,10 @@ def management_pre_billing_remove_lesson(request, invoice_id):
         )
     invoice.save(update_fields=['cancel_outcome', 'updated_at'])
 
-    # Step 11: OUTSIDE atomic — send replacement email (D-17)
-    lesson_dates = [
-        l.scheduled_date.date().strftime('%Y-%m-%d')
-        if l.scheduled_date is not None
-        else 'Unknown'
-        for l in remaining
-    ]
-    period_label = invoice.period_start.strftime('%B %Y')
+    # Step 11: OUTSIDE atomic — send replacement email (D-17): the remaining
+    # lessons and the new payment link, as just stored on the invoice.
     email_result, email_message = PreBillingEmailService.send_payment_request(
-        contact.email,
-        contact.student.get_full_name(),
-        school,
-        period_label,
-        invoice.amount,
-        lesson_dates,
-        payment_url,
+        _one_child_email(invoice, contact, school), school,
     )
     invoice.email_sent = email_result
     invoice.email_error = '' if email_result else email_message
@@ -868,32 +853,12 @@ def management_pre_billing_resend_email(request, invoice_id):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    payment_url = payment_page_url(invoice.payment_token, invoice.school)
-    resend_lessons = list(invoice.lessons.all().order_by('scheduled_date'))
-    if invoice.issued_items is not None:
-        # The same lessons the first email named, whatever the rows say now.
-        lesson_dates = _issued_lesson_dates(invoice.issued_items)
-    elif resend_lessons:
-        lesson_dates = [
-            l.scheduled_date.date().strftime('%Y-%m-%d')
-            if l.scheduled_date is not None
-            else 'Unknown'
-            for l in resend_lessons
-        ]
-    else:
-        # Issued before snapshots existed (MAP-186)
-        lesson_dates = [
-            item['date'].strftime('%Y-%m-%d') for item in _projected_items(invoice)
-        ]
+    # The same lessons and amount the first email named, whatever the rows
+    # say now (issued_now), with this child's current link and the family's
+    # current note. One child only: the family's email is resent from the
+    # family page.
     email_result, email_message = PreBillingEmailService.send_payment_request(
-        contact.email,
-        contact.student.get_full_name(),
-        invoice.school,
-        invoice.period_start.strftime('%B %Y'),
-        invoice.amount,
-        lesson_dates,
-        payment_url,
-        balance_owing=invoice.issued_balance_owing,
+        _one_child_email(invoice, contact, invoice.school), invoice.school,
     )
     invoice.email_sent = email_result
     invoice.email_error = '' if email_result else email_message

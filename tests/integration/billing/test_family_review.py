@@ -957,7 +957,8 @@ def test_send_issues_the_override_price(world):
     assert draft.amount == world.rate + price
     assert str(draft.amount) == expected['amount']
     assert _helcim_total(helcim) == draft.amount
-    assert email.args[4] == draft.amount
+    (emailed,) = email.args[0].children
+    assert emailed.amount == draft.amount
     prices = {line['sku']: Decimal(str(line['price'])) for line in helcim['line_items']}
     assert prices[f'LESSON-{priced.pk}'] == price
     assert prices[f'LESSON-{free.pk}'] == 0  # the $0.00 line is sent (ruling O12)

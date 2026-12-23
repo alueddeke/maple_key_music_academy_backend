@@ -102,12 +102,16 @@ def build(school, contact, period_start, children, note, preview):
     """
     The email to `contact` about `children` (EmailChild, in the page's order).
 
-    A child with no lessons that month is left out, unless paid. With
-    preview=False every listed child with an amount owing must carry its
-    payment link: MissingPaymentLink otherwise, so the placeholder a preview
-    shows for an unsent child can never be emailed.
+    A child with no lessons that month is left out, unless the child's
+    invoice is paid or already has a payment link. With preview=False every
+    listed child with an amount owing must carry its payment link:
+    MissingPaymentLink otherwise, so the placeholder a preview shows for an
+    unsent child can never be emailed.
     """
-    listed = tuple(child for child in children if child.state == PAID or child.lines)
+    listed = tuple(
+        child for child in children
+        if child.lines or child.state == PAID or child.payment_url
+    )
     if not preview:
         missing = [
             child.name for child in listed if child.state == TO_PAY and not child.payment_url

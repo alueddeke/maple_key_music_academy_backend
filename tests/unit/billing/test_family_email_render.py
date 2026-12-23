@@ -191,6 +191,19 @@ def test_child_without_lessons_is_left_out():
     assert email.text == _email(ava).text
 
 
+def test_child_with_a_payment_link_is_never_left_out():
+    """An invoice that was sent has a live link, whatever is known of its lessons."""
+    ava = _child('Ava Tester')
+    ben = _child('Ben Tester', '60.00', days=())
+
+    email = _email(ava, ben)
+
+    assert email.children == (ava, ben)
+    assert _block(email, 'Ben Tester') == [
+        'Ben Tester', '  Amount due: $60.00', f'  Pay online: {_link("Ben Tester")}',
+    ]
+
+
 def test_paid_sibling_listed_as_paid_without_link():
     ava = _child('Ava Tester', '300.00', state=PAID)
     ben = _child('Ben Tester', '120.00')

@@ -34,6 +34,7 @@ from .helcim_client import (
     payment_page_url,
 )
 from .email_service import PreBillingEmailService
+from . import family_email
 from .family_email import BALANCE_OWING_LABEL
 from . import lesson_rows
 from billing.metrics import invoices_sent_total
@@ -219,11 +220,6 @@ class IssuedInvoice:
         return lines
 
 
-def issued_lesson_dates(items):
-    """The email's lesson dates, from issued line items."""
-    return [item['scheduled_date'] or 'Unknown' for item in items]
-
-
 def _to_issue(invoice):
     """
     What this send issues. A retry of an unresolved send uses the snapshot its
@@ -294,6 +290,50 @@ def issued_now(invoice):
             excluded_lessons=invoice.issued_excluded_lessons or [],
         )
     return _to_issue(invoice)
+
+
+def email_child(invoice, issued, school):
+    """
+    One child's part of the invoice email. Every figure is `issued`'s
+    (issued_now, or what the send just issued); nothing is worked out here.
+
+    Paid: named as paid. $0.00: listed, no payment needed. Otherwise to pay,
+    with the invoice's payment link once it has one.
+    """
+    if invoice.status == 'paid':
+        state = family_email.PAID
+    elif not issued.amount:
+        state = family_email.NO_PAYMENT
+    else:
+        state = family_email.TO_PAY
+    to_pay = state == family_email.TO_PAY
+    return family_email.EmailChild(
+        name=invoice.student.get_full_name(),
+        lines=family_email.lesson_lines(issued.items),
+        amount=issued.amount,
+        balance_owing=issued.balance_owing,
+        credit_applied=issued.credit_applied,
+        payment_url=(
+            payment_page_url(invoice.payment_token, school)
+            if to_pay and invoice.payment_token else None
+        ),
+        state=state,
+        revised=invoice.revision > 0 and state != family_email.PAID,
+        invoice_id=invoice.pk,
+    )
+
+
+def one_child_email(invoice, contact, school, issued=None):
+    """
+    The email for one student's invoice: the family's email with one child,
+    greeted by the contact, with the office's note to the family for the month.
+    """
+    return family_email.build(
+        school, contact, invoice.period_start,
+        [email_child(invoice, issued or issued_now(invoice), school)],
+        family_email.note_for(school, invoice.period_start, contact.email),
+        preview=False,
+    )
 
 
 def _claim(invoice, issued):
@@ -456,9 +496,6 @@ def send_single_invoice(invoice, school, send_email=True):
         invoices_sent_total.labels(result='failed').inc()
         raise
 
-    # Build payment URL from subdomain + token (per-school subdomain wins)
-    payment_url = payment_page_url(helcim_response['token'], school)
-
     # Minimal atomic block ONLY for the DB write
     with transaction.atomic():
         invoice.helcim_invoice_id = str(helcim_response['invoiceId'])
@@ -477,16 +514,8 @@ def send_single_invoice(invoice, school, send_email=True):
     # Email OUTSIDE atomic + after DB commit. Failure is recorded on the
     # invoice (email_sent/email_error) so management can resend or copy the
     # payment link from the UI — a failed email is recoverable, not silent.
-    period_label = invoice.period_start.strftime('%B %Y')
     email_result, email_message = PreBillingEmailService.send_payment_request(
-        contact.email,
-        contact.student.get_full_name(),
-        school,
-        period_label,
-        issued.amount,
-        issued_lesson_dates(issued.items),
-        payment_url,
-        balance_owing=issued.balance_owing,
+        one_child_email(invoice, contact, school, issued), school,
     )
     invoice.email_sent = email_result
     invoice.email_error = '' if email_result else email_message

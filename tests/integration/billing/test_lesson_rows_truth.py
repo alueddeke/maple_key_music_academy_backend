@@ -748,8 +748,9 @@ def test_helcim_total_equals_amount_equals_emailed_amount(world, arrange, owing,
     draft.refresh_from_db()
     assert str(draft.amount) == expected['amount']
     assert _helcim_total(helcim) == draft.amount
-    assert email.args[4] == draft.amount
-    assert str(email.kwargs['balance_owing']) == expected['balance_owing']
+    (emailed,) = email.args[0].children
+    assert emailed.amount == draft.amount
+    assert str(emailed.balance_owing) == expected['balance_owing']
     descriptions = [li['description'] for li in helcim['line_items']]
     assert ('Balance owing from earlier lessons' in descriptions) is owing
     assert bool(helcim.get('discount')) is discount
@@ -783,7 +784,8 @@ def test_helcim_total_equals_amount_after_a_lesson_is_removed(world):
     amount = Decimal(response.data['amount'])
     assert amount == 2 * world.rate - world.rate / 2
     assert _helcim_total(client.return_value.create_invoice.call_args.kwargs) == amount
-    assert email.call_args.args[4] == amount
+    (emailed,) = email.call_args.args[0].children
+    assert emailed.amount == amount
     assert response.data['balance_owing'] == '0.00'
 
 
@@ -873,8 +875,9 @@ def test_resend_email_repeats_what_was_issued(world):
         response = world._invoice_request('post', 'management_pre_billing_resend_email', draft)
 
     assert response.status_code == 200
-    assert again.call_args.args[4:6] == first.args[4:6]
-    assert again.call_args.kwargs['balance_owing'] == world.rate
+    (resent,), (sent,) = again.call_args.args[0].children, first.args[0].children
+    assert (resent.amount, resent.lines) == (sent.amount, sent.lines)
+    assert resent.balance_owing == world.rate
 
 
 # ---------------------------------------------------------------------------

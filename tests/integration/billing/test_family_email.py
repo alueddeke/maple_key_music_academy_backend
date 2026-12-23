@@ -7,15 +7,33 @@ every child.
 
 Months and the World helper are those of test_lesson_rows_truth: `NEXT` is the
 month being invoiced, `THIS` an earlier one. Prices come from the school's
-settings.
+settings. Helcim is an in-memory fake; the emails are read from Django's test
+outbox, so each test sees the message handed to the provider.
 """
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import patch
+
 import pytest
 from django.contrib.auth import get_user_model
+from django.core import mail
+from django.core.management import call_command
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.test import APIClient
 
-from billing.models import BillableContact, FamilyInvoiceNote, PreBillingInvoice
+from billing.models import (
+    BillableContact,
+    FamilyInvoiceNote,
+    InvoiceSendItem,
+    InvoiceSendRun,
+    Lesson,
+    PreBillingInvoice,
+)
+from billing.services.family_email import REPLACES_EARLIER
+from billing.services.helcim_client import payment_page_url
 from tests.integration.billing.test_lesson_rows_truth import NEXT, THIS, World
+from tests.integration.billing.test_pre_billing_recall import FakeHelcim
 
 pytestmark = pytest.mark.django_db
 User = get_user_model()
@@ -31,8 +49,23 @@ def world(school, school_settings, teacher_user, management_user):
     return World(school, school_settings, teacher_user, management_user)
 
 
+@pytest.fixture
+def helcim():
+    """Helcim as an in-memory fake, at the send service and at the views."""
+    fake = FakeHelcim()
+    with patch('billing.services.invoice_sending.HelcimClient', fake), \
+            patch('billing.views.pre_billing.HelcimClient', fake):
+        yield fake
+
+
 def _contact(student):
     return BillableContact.objects.get(student=student, is_primary=True)
+
+
+def _name_contact(student, first_name='Pat', last_name='Parent'):
+    BillableContact.objects.filter(student=student).update(
+        first_name=first_name, last_name=last_name)
+    return _contact(student)
 
 
 def _sibling(world, tag='two', **kwargs):
@@ -72,6 +105,33 @@ def _save_note(world, invoice, note):
 
 def _notes():
     return sorted(FamilyInvoiceNote.objects.values_list('contact_email', 'period_start', 'note'))
+
+
+def _post(world, name, invoice, body=None):
+    return world.mgmt.post(_url(name, invoice), body or {}, format='json')
+
+
+def _send_one(world, invoice):
+    """The single-student send, as the invoice's own page does it."""
+    response = _post(world, 'management_pre_billing_send', invoice)
+    assert response.status_code == 200, response.data
+    invoice.refresh_from_db()
+    return invoice
+
+
+def _link(invoice):
+    """The payment link the invoice holds now."""
+    invoice.refresh_from_db()
+    assert invoice.payment_token
+    return payment_page_url(invoice.payment_token, invoice.school)
+
+
+def _paragraphs(message):
+    return message.body.split('\n\n')
+
+
+def _lesson_lines(message):
+    return [line for line in message.body.split('\n') if line.endswith(' minutes')]
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +282,111 @@ def test_note_needs_a_management_login(world):
     assert world.as_teacher.put(url, {'note': 'x'}, format='json').status_code == 403
     assert APIClient().put(url, {'note': 'x'}, format='json').status_code == 401
     assert not FamilyInvoiceNote.objects.exists()
+
+
+# ---------------------------------------------------------------------------
+# One student's emails use the same template (Requirement 8)
+# ---------------------------------------------------------------------------
+
+def test_single_student_send_greets_contact(world, helcim):
+    contact = _name_contact(world.student)
+    (draft,) = _drafts(world, world.student)
+    _save_note(world, draft, 'See you at the recital.')
+
+    _send_one(world, draft)
+
+    (message,) = mail.outbox
+    assert message.to == [contact.email]
+    greeting, note, opening = _paragraphs(message)[:3]
+    assert greeting == f'Dear {contact.first_name},'
+    assert note == 'See you at the recital.'
+    assert opening == f'Here is your invoice for {NEXT:%B %Y}.'
+    assert world.student.get_full_name() in message.body
+    assert message.body.count(_link(draft)) == 1
+
+
+def test_resend_on_student_page_greets_contact(world, helcim):
+    """Resend Email on a child's own page sends that child's email only, with
+    the family's note as it reads now."""
+    contact = _name_contact(world.student)
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    _send_one(world, first), _send_one(world, second)
+    _save_note(world, second, 'Written after sending.')
+    mail.outbox.clear()
+    calls = list(helcim.calls)
+
+    response = _post(world, 'management_pre_billing_resend_email', first)
+
+    assert response.status_code == 200, response.data
+    (message,) = mail.outbox
+    greeting, note = _paragraphs(message)[:2]
+    assert greeting == f'Dear {contact.first_name},'
+    assert note == 'Written after sending.'
+    assert _link(first) in message.body
+    assert _link(second) not in message.body
+    assert two.get_full_name() not in message.body
+    assert helcim.calls == calls
+
+
+def test_remove_lesson_replacement_email_greets_contact(world, helcim):
+    """Remove lesson works on invoices made from Lesson records."""
+    contact = _name_contact(world.student)
+    lessons = [
+        Lesson.objects.create(
+            teacher=world.teacher, student=world.student, school=world.school,
+            lesson_type='online', scheduled_date=timezone.now() + timedelta(days=n),
+            duration=Decimal('1.00'), status='confirmed',
+        ) for n in (1, 2, 3)
+    ]
+    Lesson.objects.filter(pk__in=[lesson.pk for lesson in lessons]).update(student_rate=world.rate)
+    invoice = world.invoice(NEXT, 'draft', 3 * world.rate)
+    invoice.lessons.set(lessons)
+    first_link = _link(_send_one(world, invoice))
+    mail.outbox.clear()
+
+    response = _post(
+        world, 'management_pre_billing_remove_lesson', invoice, {'lesson_id': lessons[0].pk})
+
+    assert response.status_code == 200, response.data
+    (message,) = mail.outbox
+    assert _paragraphs(message)[0] == f'Dear {contact.first_name},'
+    assert REPLACES_EARLIER in message.body
+    assert len(_lesson_lines(message)) == len(lessons) - 1
+    assert f'Amount due: ${2 * world.rate:.2f}' in message.body
+    assert _link(invoice) in message.body
+    assert first_link not in message.body
+
+
+def test_send_run_worker_email_greets_contact(world, helcim):
+    contact = _name_contact(world.student)
+    (draft,) = _drafts(world, world.student)
+    run = InvoiceSendRun.objects.create(
+        school=world.school, period_start=NEXT, created_by=world.manager, item_count=1)
+    InvoiceSendItem.objects.create(run=run, invoice=draft, position=0)
+
+    call_command('process_invoice_send_runs', '--once')
+
+    (message,) = mail.outbox
+    assert message.to == [contact.email]
+    assert _paragraphs(message)[0] == f'Dear {contact.first_name},'
+    assert _link(draft) in message.body
+
+
+def test_single_send_email_shows_the_credit_helcim_was_given(world, helcim):
+    """The "Credit applied" line is the discount on the Helcim invoice."""
+    world.post('waived_rollover', world.rate / 2, source_batch_item=world.row(THIS, status='waived'))
+    (draft,) = _drafts(world, world.student)
+
+    with patch.object(helcim, 'create_invoice', wraps=helcim.create_invoice) as created:
+        _send_one(world, draft)
+
+    discount = Decimal(str(created.call_args.kwargs['discount']['amount']))
+    (message,) = mail.outbox
+    assert discount == world.rate / 2
+    assert f'Credit applied: ${discount:.2f}' in message.body
+    assert f'Amount due: ${draft.amount:.2f}' in message.body
+    assert draft.amount == world.rate - discount
 
 
 # ---------------------------------------------------------------------------
