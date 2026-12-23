@@ -269,8 +269,11 @@ class User(AbstractUser):
     )
     # Student Billing switch (MAP-399). Students only. Off = the office bills
     # the family by hand: no draft, no send, no wallet rows at approval.
+    # db_default: an image from before migration 0092 can still create and
+    # save users, here and in the history table (MAP-453).
     student_billing_enabled = models.BooleanField(
         default=False,
+        db_default=False,
         help_text=(
             "Student Billing on/off (students only). Off: Generate Drafts, "
             "Send All and approval-time wallet charges skip this student."
