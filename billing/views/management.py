@@ -1879,10 +1879,12 @@ def management_approve_batch(request, batch_id):
 
     If any step fails, entire transaction is rolled back.
 
-    The batch lock comes first, before any row is read: a writer of this
-    month's rows locks the batch too, so it either finishes before the rows
-    are read here or waits and then finds the month approved. Of two approvals
-    at once, the second waits and gets the 400 below.
+    The batch lock comes first, before any row is read. Skip and Restore, the
+    Invoice Review edits, the trial lesson, the teacher rate apply and a
+    schedule edit, delete, pause or resume lock the batch before they write
+    its rows: each finishes before the rows are read here, or waits and then
+    finds the month approved. Of two approvals at once, the second waits and
+    gets the 400 below.
     """
     from django.db import transaction
     from ..models import StudentInvoice, SchoolSettings, StudentCreditAccount, PreBillingInvoice
