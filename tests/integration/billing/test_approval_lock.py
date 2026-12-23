@@ -319,6 +319,26 @@ def test_approval_of_a_month_rejected_meanwhile_writes_nothing(world, session):
     assert not BatchLessonItem.objects.filter(created_lesson__isnull=False).exists()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_approval_of_a_month_deleted_meanwhile_is_not_found(world, session):
+    """Read again under the lock and gone: the answer of a month that does not exist."""
+    batch, first, second = _submitted_month(world)
+    lessons, ledger = Lesson.objects.count(), CreditTransaction.objects.count()
+
+    deletion = session(
+        lambda: MonthlyInvoiceBatch.objects.select_for_update().get(pk=batch.pk).delete(),
+        hold=True)
+    approval = session(lambda: _approve(world, batch))
+    _wait_until_blocked(1)
+    deletion.finish()
+    approved = approval.finish()
+
+    afterwards = _approve(world, batch)
+    assert (approved.status_code, approved.data) == (404, afterwards.data)
+    assert not StudentInvoice.objects.exists()
+    assert (Lesson.objects.count(), CreditTransaction.objects.count()) == (lessons, ledger)
+
+
 # ---------------------------------------------------------------------------
 # The other writers of a submitted month's rows
 # ---------------------------------------------------------------------------
@@ -445,6 +465,31 @@ def test_schedule_deleted_during_approval_leaves_the_approved_month_alone(world,
     assert not RecurringLessonsSchedule.objects.filter(pk=schedule.pk).exists()
     assert len(rows) == held and world.rows() == rows
     assert [_charges(row) for row in rows] == [[row.calculate_student_charge()] for row in rows]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_two_deletes_of_one_schedule_at_once_delete_it_once(world, session):
+    """The schedule is locked first: the second delete waits and finds it gone."""
+    schedule = world.weekly()
+    world.draft()
+    assert world.rows()
+
+    def delete():
+        return _manager(world).delete(world.schedule_url(schedule))
+
+    # Both deletes have found the schedule and wait for its lock.
+    held = session(
+        lambda: RecurringLessonsSchedule.objects.select_for_update().get(pk=schedule.pk),
+        hold=True)
+    deletes = [session(delete) for _ in range(2)]
+    _wait_until_blocked(2)
+    held.finish()
+    deleted, refused = sorted((d.finish() for d in deletes), key=lambda r: r.status_code)
+
+    afterwards = delete()
+    assert deleted.status_code == 200, deleted.content
+    assert (refused.status_code, refused.data) == (404, afterwards.data)
+    assert world.rows() == []
 
 
 @pytest.mark.django_db(transaction=True)
