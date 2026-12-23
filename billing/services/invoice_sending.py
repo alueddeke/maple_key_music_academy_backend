@@ -47,6 +47,28 @@ class InvoiceSendConflict(Exception):
     """Raised when an invoice is not in a sendable state (double-send guard)."""
 
 
+class InvoiceHasNoLessons(HelcimAPIError):
+    """The invoice lists no lesson. Refused before anything is claimed."""
+
+    def __init__(self):
+        # status_code=400: a validation failure, so the send-run worker never
+        # retries it (a bare HelcimAPIError reads as a transient network error).
+        super().__init__(
+            'This invoice has no lesson dates. Add lessons before sending.',
+            status_code=400,
+        )
+
+
+class InvoiceZeroBalance(HelcimAPIError):
+    """The invoice asks for $0.00. Refused before anything is claimed."""
+
+    def __init__(self):
+        super().__init__(
+            'This invoice has a $0.00 balance. Only invoices with an amount owing can be sent.',
+            status_code=400,
+        )
+
+
 def helcim_invoice_number(invoice_pk, attempt_id):
     """
     Client-supplied Helcim invoiceNumber for one send attempt (MAP-185):
@@ -163,6 +185,18 @@ class IssuedInvoice:
     balance_owing: Decimal      # part of `amount` owed from earlier lessons
     excluded_lessons: list      # skipped lessons, for the invoice page
 
+    @property
+    def credit_applied(self):
+        """
+        Wallet credit taken off the lines: the lessons plus what is owed from
+        before, less `amount`; never below zero. The same sum credit_discount
+        hands to Helcim as the invoice's discount.
+        """
+        charged = sum(
+            (Decimal(item['charge']) for item in self.items), self.balance_owing,
+        )
+        return max(Decimal('0.00'), charged - self.amount)
+
     def helcim_line_items(self):
         """One line per lesson, plus what is owed from before: Σ − discount == amount."""
         lines = [
@@ -245,23 +279,34 @@ def _to_issue(invoice):
     )
 
 
+def issued_now(invoice):
+    """
+    What the invoice asks the family for as it stands. Reads only.
+
+    Once sent, that is exactly what was issued, whatever the teacher's rows
+    say now. For a draft it is what a send would issue at this moment. An
+    invoice issued before snapshots were stored (MAP-186) reads its Lesson
+    records, or the schedules' projection, with its stored amount.
+    """
+    if invoice.status != 'draft' and invoice.issued_items is not None:
+        return IssuedInvoice(
+            items=invoice.issued_items,
+            amount=invoice.amount,
+            balance_owing=invoice.issued_balance_owing or Decimal('0.00'),
+            excluded_lessons=invoice.issued_excluded_lessons or [],
+        )
+    return _to_issue(invoice)
+
+
 def _claim(invoice, issued):
     """
     Refuse an invoice that cannot be sent, then claim it and store what is
     issued. Returns (previous attempt's Helcim number or None, new number).
     """
-    # status_code=400: validation failures, so the send-run worker never
-    # retries them (a bare HelcimAPIError reads as a transient network error).
     if not issued.items:
-        raise HelcimAPIError(
-            'This invoice has no lesson dates. Add lessons before sending.',
-            status_code=400,
-        )
+        raise InvoiceHasNoLessons()
     if not issued.amount:
-        raise HelcimAPIError(
-            'This invoice has a $0.00 balance. Only invoices with an amount owing can be sent.',
-            status_code=400,
-        )
+        raise InvoiceZeroBalance()
 
     # Claim (MAP-185): one conditional UPDATE accepts a draft, or an
     # unresolved send whose attempt id is the one this caller read. Rotating
@@ -308,10 +353,13 @@ def _claim(invoice, issued):
     return previous_number, helcim_invoice_number(invoice.pk, new_attempt_id)
 
 
-def send_single_invoice(invoice, school):
+def send_single_invoice(invoice, school, send_email=True):
     """
     Send a PreBillingInvoice via Helcim and email — a draft, or an unresolved
     earlier attempt (status='sending', send_outcome='unknown').
+
+    With send_email=False only the Helcim invoice is made and email_sent stays
+    False: the family send emails every child of the family at once (MAP-402).
 
     All HelcimClient HTTP calls are OUTSIDE any transaction.atomic() block
     per the hard architectural constraint (STATE.md / T-19-03-06).
@@ -335,6 +383,8 @@ def send_single_invoice(invoice, school):
     Raises:
         InvoiceSendConflict: another caller holds the claim
         BillableContact.DoesNotExist: if no primary contact found
+        InvoiceHasNoLessons, InvoiceZeroBalance: nothing to issue; the invoice
+            is left as it was (both are HelcimAPIError with status_code 400)
         HelcimAPIError: if Helcim create_customer / lookup / create_invoice fails
     """
     # Re-assert school isolation (belt-and-suspenders; caller already enforces this)
@@ -423,6 +473,8 @@ def send_single_invoice(invoice, school):
         invoice.send_outcome = 'sent'
         invoice.save()
     invoices_sent_total.labels(result='sent').inc()
+    if not send_email:
+        return
 
     # Email OUTSIDE atomic + after DB commit. Failure is recorded on the
     # invoice (email_sent/email_error) so management can resend or copy the
