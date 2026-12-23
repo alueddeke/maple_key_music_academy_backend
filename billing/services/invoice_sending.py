@@ -34,13 +34,11 @@ from .helcim_client import (
     payment_page_url,
 )
 from .email_service import PreBillingEmailService
+from .family_email import BALANCE_OWING_LABEL
 from . import lesson_rows
 from billing.metrics import invoices_sent_total
 
 logger = logging.getLogger(__name__)
-
-
-BALANCE_OWING_LABEL = 'Balance owing from earlier lessons'
 
 
 class InvoiceSendConflict(Exception):
