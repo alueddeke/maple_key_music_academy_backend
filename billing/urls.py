@@ -122,6 +122,11 @@ urlpatterns = [
     path('management/pre-billing/<int:invoice_id>/skip-date/', views.management_pre_billing_skip_date, name='management_pre_billing_skip_date'),
     path('management/pre-billing/<int:invoice_id>/restore-date/', views.management_pre_billing_restore_date, name='management_pre_billing_restore_date'),
 
+    # MAP-401: Add lesson and Change length on the family page.
+    # one-off/ MUST appear before <int:item_id>/ (same resolver rule as send-all/).
+    path('management/batch-items/one-off/', views.management.management_batch_item_one_off, name='management_batch_item_one_off'),
+    path('management/batch-items/<int:item_id>/', views.management.management_batch_item_length, name='management_batch_item_length'),
+
     # Phase 21: Billing Dashboard (DASH-01 through DASH-04)
     path('management/dashboard/batches/', views.management_dashboard_batches, name='management_dashboard_batches'),
     path('management/dashboard/period/', views.management.management_dashboard_period, name='management_dashboard_period'),

@@ -134,6 +134,8 @@ ROUTE_MANIFEST = {
     'management_pre_billing_recall': MANAGEMENT_ONLY,
     'management_pre_billing_skip_date': MANAGEMENT_ONLY,
     'management_pre_billing_restore_date': MANAGEMENT_ONLY,
+    'management_batch_item_one_off': MANAGEMENT_ONLY,
+    'management_batch_item_length': MANAGEMENT_ONLY,
     'management_dashboard_batches': MANAGEMENT_ONLY,
     'management_dashboard_data': MANAGEMENT_ONLY,
     'management_dashboard_period': MANAGEMENT_ONLY,

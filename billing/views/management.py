@@ -14,12 +14,14 @@ from ..serializers import (
     BillableContactSerializer, StudentCreateSerializer,
     MonthlyInvoiceBatchSerializer, BatchLessonItemSerializer, RecurringScheduleSerializer,
     BatchRejectionSnapshotSerializer, TeacherDetailSerializer, TeacherUpdateSerializer,
-    TrialLessonCreateSerializer
+    TrialLessonCreateSerializer, ManagementLessonLengthSerializer,
+    ManagementOneOffLessonSerializer,
 )
 from ..services.bulk_lesson_items import bulk_update_lesson_items
 from ..services.lesson_rows import (
-    SCHOOL_TZ, follow_schedule_duration, follow_schedule_type, land_moved_lessons,
-    lock_student_drafts, release_lock_on_edit, store_draft_amounts,
+    SCHOOL_TZ, LessonToggleError, add_one_off_lesson, change_lesson_length,
+    follow_schedule_duration, follow_schedule_type, land_moved_lessons,
+    lock_student_drafts, reads_rows, release_lock_on_edit, store_draft_amounts,
 )
 from ..services.rates import resolve_rates
 from ..services.teacher_pay import approved_teacher_pay
@@ -29,6 +31,7 @@ from custom_auth.decorators import (
     role_required, teacher_required, management_required,
     teacher_or_management_required
 )
+from .pre_billing import STUDENT_BILLING_OFF_ERROR
 import logging
 import calendar
 from datetime import date
@@ -1190,6 +1193,160 @@ def management_student_trial_lesson(request, student_id):
         item.refresh_from_db()
 
     return Response(_trial_item_payload(item), status=status.HTTP_201_CREATED)
+
+
+# ============================================================================
+# FAMILY PAGE: ADD LESSON AND CHANGE LENGTH (MAP-401)
+# ============================================================================
+
+NOT_A_DRAFT_ERROR = 'Lessons can only be added to a draft invoice. Recall the invoice first.'
+NO_DRAFT_ERROR = 'No draft invoice for this student and month. Generate drafts first.'
+
+
+def _first_error(errors):
+    """Serializer errors as the one sentence of a {"error": ...} body."""
+    if 'fields' in errors:  # StrictFieldsMixin: keys the body may not carry
+        unknown = errors['fields']
+        return f"Unknown field{'s' if len(unknown) > 1 else ''}: {', '.join(unknown)}"
+    field, messages = next(iter(errors.items()))
+    message = str(messages[0])
+    return message if field == 'error' else f'{field}: {message}'
+
+
+def _lock_drafts_for_edit(student, school, year, month):
+    """
+    Lock the student's draft family invoices and return them. Call inside
+    transaction.atomic(), before a Monthly Invoice or a row is locked.
+
+    The family page edits the lessons of a draft only: the student's invoice
+    for the month must be a draft that is read from the lesson rows. Anything
+    else is refused with a sentence for management.
+    """
+    if not student.student_billing_enabled:
+        raise LessonToggleError(STUDENT_BILLING_OFF_ERROR)
+    drafts = lock_student_drafts(student, school)
+    period_start = date(year, month, 1)
+    draft = next((d for d in drafts if d.period_start == period_start), None)
+    if draft is None:
+        issued = PreBillingInvoice.objects.filter(
+            student=student, school=school, period_start=period_start,
+        ).exists()
+        raise LessonToggleError(NOT_A_DRAFT_ERROR if issued else NO_DRAFT_ERROR)
+    if not reads_rows(draft):
+        # A draft made from Lesson records before MAP-400.
+        raise LessonToggleError(STUDENT_BILLING_OFF_ERROR)
+    return drafts
+
+
+@api_view(['POST'])
+@management_required
+def management_batch_item_one_off(request):
+    """
+    POST /api/billing/management/batch-items/one-off/
+
+    Add lesson on the family page: one lesson outside any schedule, on the
+    teacher's Monthly Invoice for the month of the date (created when there
+    is none) and so a line on the student's draft.
+
+    Body: student, teacher, scheduled_date, start_time, duration, lesson_type,
+    and optionally price_override (2dp, >= 0, or null) or no_charge. Neither =
+    the standard price, worked out here. no_charge = a price of 0.00. Teacher
+    pay is teacher rate × length whatever the price.
+
+    201 → the lesson row. 400 {"error": <sentence>} when the body is wrong,
+    the teacher is not the student's, the student's invoice for that month is
+    not a draft, the lesson exists already, or the teacher's month is
+    approved. 404 when the student or the teacher is not in this school.
+
+    One transaction, locks in the order invoice, Monthly Invoice, row; the
+    draft's stored amount follows the new line.
+    """
+    serializer = ManagementOneOffLessonSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(
+            {'error': _first_error(serializer.errors)}, status=status.HTTP_400_BAD_REQUEST,
+        )
+    data = serializer.validated_data
+    school = request.user.school
+    student = User.objects.filter(
+        pk=data['student'], user_type='student', is_active=True, school=school,
+    ).first()
+    if student is None:
+        return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+    teacher = User.objects.filter(pk=data['teacher'], user_type='teacher', school=school).first()
+    if teacher is None:
+        return Response({'error': 'Teacher not found'}, status=status.HTTP_404_NOT_FOUND)
+    if not student.assigned_teachers.filter(pk=teacher.pk, is_active=True).exists():
+        return Response(
+            {'error': 'teacher is not assigned to this student'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    lesson_date = data['scheduled_date']
+    price = Decimal('0.00') if data['no_charge'] else data['price_override']
+    try:
+        with transaction.atomic():
+            drafts = _lock_drafts_for_edit(student, school, lesson_date.year, lesson_date.month)
+            item = add_one_off_lesson(
+                student, teacher, school,
+                scheduled_date=lesson_date,
+                start_time=data['start_time'],
+                duration=data['duration'],
+                lesson_type=data['lesson_type'],
+                price_override=price,
+            )
+            store_draft_amounts(drafts)
+    except LessonToggleError as e:
+        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    logger.info(
+        'Lesson row %s added by user=%s: student=%s teacher=%s %s price_override=%s',
+        item.pk, request.user.id, student.pk, teacher.pk, lesson_date, price,
+    )
+    # Rates as the DB stores them, so the body equals a later read.
+    item.refresh_from_db()
+    return Response(BatchLessonItemSerializer(item).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(['PATCH'])
+@management_required
+def management_batch_item_length(request, item_id):
+    """
+    PATCH /api/billing/management/batch-items/<item_id>/
+
+    Change length on the family page. Body: exactly {duration}. Changes that
+    lesson row only, never its schedule; a price_override stays as it is.
+    Offered on a line of a draft only, and refused for anything else.
+
+    200 → the lesson row. 400 {"error": <sentence>}; 404 when the row is not
+    in this school. Same transaction and lock order as Add lesson.
+    """
+    serializer = ManagementLessonLengthSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(
+            {'error': _first_error(serializer.errors)}, status=status.HTTP_400_BAD_REQUEST,
+        )
+    school = request.user.school
+    row = (
+        BatchLessonItem.objects.select_related('batch', 'student')
+        .filter(pk=item_id, batch__school=school).first()
+    )
+    if row is None:
+        return Response({'error': 'Lesson not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    try:
+        with transaction.atomic():
+            drafts = _lock_drafts_for_edit(row.student, school, row.batch.year, row.batch.month)
+            item = change_lesson_length(row, serializer.validated_data['duration'])
+            store_draft_amounts(drafts)
+    except LessonToggleError as e:
+        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    logger.info(
+        'Lesson row %s: length %s -> %s by user=%s',
+        item.pk, row.duration, item.duration, request.user.id,
+    )
+    return Response(BatchLessonItemSerializer(item).data)
 
 
 # ============================================================================
