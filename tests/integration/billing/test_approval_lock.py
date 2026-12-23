@@ -34,6 +34,7 @@ from billing.models import (
     RecurringLessonsSchedule,
     StudentInvoice,
 )
+from billing.services.lesson_rows import MONTH_APPROVED_ERROR
 from tests.integration.billing.test_lesson_rows_truth import LAST, NEXT, THIS, World
 
 WAIT = 20  # seconds before a stuck thread or a missing wait fails the test
@@ -178,6 +179,23 @@ def _edit_teacher_form(world, rate):
     return _manager(world).put(
         reverse('management_update_teacher', kwargs={'pk': world.teacher.pk}),
         {'hourly_rate': str(rate), 'apply_to_schedules': True}, format='json')
+
+
+def _add_lesson(world, row):
+    """The family page, Add lesson (MAP-401): one more lesson in the row's month."""
+    return _manager(world).post(
+        reverse('management_batch_item_one_off'),
+        {'student': world.student.pk, 'teacher': world.teacher.pk,
+         'scheduled_date': row.scheduled_date.replace(day=24).isoformat(),
+         'start_time': '10:00', 'duration': '0.50', 'lesson_type': 'online'},
+        format='json')
+
+
+def _change_length(world, row):
+    """The family page, Change length (MAP-401)."""
+    return _manager(world).patch(
+        reverse('management_batch_item_length', kwargs={'item_id': row.pk}),
+        {'duration': '0.25'}, format='json')
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +538,37 @@ def test_old_skipped_date_moved_during_approval_leaves_the_approved_month_alone(
     assert opened.finish().status_code == 200
     assert _as_saved(second) == row
     assert _charges(second) == [price]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize('edit', [_add_lesson, _change_length])
+def test_family_page_edit_started_during_approval_is_refused_and_changes_nothing(
+    world, session, edit,
+):
+    """
+    MAP-401, Add lesson and Change length on the family page. Each takes the
+    month's lock before it reads or writes a row, so it waits for the approval
+    and then gets the sentence of an approved month.
+    """
+    batch, first, second = _submitted_month(world)
+    world.draft()
+    price = second.calculate_student_charge()
+    balance = world.account().balance
+    row, rows = _as_saved(second), BatchLessonItem.objects.count()
+
+    approval = session(lambda: _approve(world, batch), hold=True)
+    edited = session(lambda: edit(world, second))
+    _wait_until_blocked(1)
+    approved, refused = approval.finish(), edited.finish()
+
+    assert approved.status_code == 200, approved.content
+    afterwards = edit(world, second)
+    assert (refused.status_code, refused.data) == (400, {'error': MONTH_APPROVED_ERROR})
+    assert afterwards.data == refused.data
+    assert BatchLessonItem.objects.count() == rows
+    assert _as_saved(second) == row
+    assert _charges(second) == [price]
+    assert world.account().balance == balance - 2 * price
 
 
 # ---------------------------------------------------------------------------
