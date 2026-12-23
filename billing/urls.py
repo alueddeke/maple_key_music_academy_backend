@@ -1,7 +1,10 @@
 from django.urls import path
 from . import views
 from .views.pre_billing import management_pre_billing_family, management_pre_billing_recall
-from .views.pre_billing_family import management_pre_billing_family_note
+from .views.pre_billing_family import (
+    management_pre_billing_family_email_preview,
+    management_pre_billing_family_note,
+)
 
 #function as endpoints for the billing app
 
@@ -118,6 +121,7 @@ urlpatterns = [
     path('management/pre-billing/<int:invoice_id>/family/', management_pre_billing_family, name='management_pre_billing_family'),
     # MAP-402: the family's note and its one email.
     path('management/pre-billing/<int:invoice_id>/family/note/', management_pre_billing_family_note, name='management_pre_billing_family_note'),
+    path('management/pre-billing/<int:invoice_id>/family/email-preview/', management_pre_billing_family_email_preview, name='management_pre_billing_family_email_preview'),
     path('management/pre-billing/<int:invoice_id>/send/', views.management_pre_billing_send, name='management_pre_billing_send'),
     path('management/pre-billing/<int:invoice_id>/remove-lesson/', views.management_pre_billing_remove_lesson, name='management_pre_billing_remove_lesson'),
     path('management/pre-billing/<int:invoice_id>/resend-email/', views.management_pre_billing_resend_email, name='management_pre_billing_resend_email'),

@@ -18,19 +18,25 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.core.management import call_command
+from django.db import transaction
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from billing.models import (
+    BatchLessonItem,
     BillableContact,
+    CreditTransaction,
     FamilyInvoiceNote,
     InvoiceSendItem,
     InvoiceSendRun,
     Lesson,
+    MonthlyInvoiceBatch,
     PreBillingInvoice,
+    StudentCreditAccount,
 )
-from billing.services.family_email import REPLACES_EARLIER
+from billing.services import ledger
+from billing.services.family_email import LINK_PLACEHOLDER, REPLACES_EARLIER
 from billing.services.helcim_client import payment_page_url
 from tests.integration.billing.test_lesson_rows_truth import NEXT, THIS, World
 from tests.integration.billing.test_pre_billing_recall import FakeHelcim
@@ -42,6 +48,8 @@ NOT_FOUND = {'error': 'Invoice not found'}
 NOTE_NOT_TEXT = {'error': 'The note must be text.'}
 NOTE_TOO_LONG = {'error': 'The note can be at most 1,000 characters.'}
 NOTE_LIMIT = 1000
+NO_CONTACT = {'error': 'No primary billing contact for this student'}
+NOTHING_TO_SEND = {'error': 'Nothing to send: no payment is needed this month.'}
 
 
 @pytest.fixture
@@ -124,6 +132,40 @@ def _link(invoice):
     invoice.refresh_from_db()
     assert invoice.payment_token
     return payment_page_url(invoice.payment_token, invoice.school)
+
+
+def _cover_with_credit(world, student, amount):
+    """Wallet credit, as a waived lesson of an earlier month leaves it."""
+    with transaction.atomic():
+        ledger.post(
+            world.account(student), type='waived_rollover', amount=amount,
+            source_batch_item=world.row(THIS, student=student, status='waived'),
+        )
+
+
+def _state():
+    """Everything a send, a sync or an email result could change, read fresh."""
+    return {
+        'invoices': list(PreBillingInvoice.objects.order_by('pk').values()),
+        'invoice_history': PreBillingInvoice.history.count(),
+        'rows': list(BatchLessonItem.objects.order_by('pk').values()),
+        'months': list(MonthlyInvoiceBatch.objects.order_by('pk').values()),
+        'contacts': list(BillableContact.objects.order_by('pk').values()),
+        'wallets': list(StudentCreditAccount.objects.order_by('pk').values()),
+        'ledger': CreditTransaction.objects.count(),
+        'notes': list(FamilyInvoiceNote.objects.order_by('pk').values()),
+    }
+
+
+def _preview(world, invoice):
+    return world.mgmt.get(_url('management_pre_billing_family_email_preview', invoice))
+
+
+def _block(text, student):
+    """The lines of an email's text about one child."""
+    name = student.get_full_name()
+    (block,) = [p for p in text.split('\n\n') if p.split('\n')[0].startswith(name)]
+    return block.split('\n')
 
 
 def _paragraphs(message):
@@ -285,6 +327,91 @@ def test_note_needs_a_management_login(world):
 
 
 # ---------------------------------------------------------------------------
+# The preview (Requirement 2)
+# ---------------------------------------------------------------------------
+
+def test_preview_placeholder_for_unsent_child_and_real_link_for_sent_child(world, helcim):
+    contact = _name_contact(world.student)
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    _send_one(world, first)
+    _save_note(world, second, 'A note.')
+
+    response = _preview(world, second)
+
+    assert response.status_code == 200, response.data
+    assert response.data['to'] == contact.email
+    assert response.data['subject'] == f'{world.school.name} — invoice for {NEXT:%B %Y}'
+    text = response.data['text']
+    assert text.split('\n\n')[:2] == [f'Dear {contact.first_name},', 'A note.']
+    assert _block(text, world.student)[-1] == f'  Pay online: {_link(first)}'
+    assert _block(text, two)[-1] == f'  Pay online: {LINK_PLACEHOLDER}'
+    # The same preview whichever child's invoice names the family.
+    assert _preview(world, first).data == response.data
+
+
+def _covered_by_credit(world):
+    (draft,) = _drafts(world, world.student)
+    _cover_with_credit(world, world.student, world.rate)
+    return draft
+
+
+def _no_lessons(world):
+    return world.invoice(NEXT, 'draft', Decimal('0.00'))
+
+
+def _already_paid(world):
+    return world.invoice(NEXT, 'paid', world.rate)
+
+
+@pytest.mark.parametrize('arrange', [_covered_by_credit, _no_lessons, _already_paid])
+def test_preview_400_when_nothing_to_send(world, arrange):
+    invoice = arrange(world)
+
+    response = _preview(world, invoice)
+
+    assert (response.status_code, response.data) == (400, NOTHING_TO_SEND)
+
+
+def test_preview_without_a_primary_contact_is_400(world):
+    (draft,) = _drafts(world, world.student)
+    BillableContact.objects.filter(student=world.student).delete()
+
+    response = _preview(world, draft)
+
+    assert (response.status_code, response.data) == (400, NO_CONTACT)
+
+
+def test_preview_other_school_invoice_is_404(world, second_school, second_school_settings):
+    (draft,) = _drafts(world, world.student)
+    outsider = User.objects.create_user(
+        email='manager@far.test', password='x', user_type='management',
+        first_name='Far', last_name='Manager', school=second_school, is_approved=True,
+    )
+    as_outsider = APIClient()
+    as_outsider.force_authenticate(outsider)
+
+    response = as_outsider.get(_url('management_pre_billing_family_email_preview', draft))
+
+    assert (response.status_code, response.data) == (404, NOT_FOUND)
+
+
+def test_preview_makes_no_helcim_call_and_no_write(world, helcim):
+    """Not even the sync that opening the page or sending runs: a schedule
+    added since the draft was made stays unread until then."""
+    first, _ = _drafts(world, world.student, _sibling(world))
+    world.weekly()
+    before = _state()
+
+    response = _preview(world, first)
+
+    assert response.status_code == 200, response.data
+    assert helcim.calls == []
+    assert mail.outbox == []
+    assert _state() == before
+
+
+# ---------------------------------------------------------------------------
 # One student's emails use the same template (Requirement 8)
 # ---------------------------------------------------------------------------
 
@@ -406,3 +533,15 @@ def test_note_response_keys(world):
 
     assert response.status_code == 200
     assert response.data == {'note': 'A note.'}
+
+
+def test_preview_response_keys(world):
+    (draft,) = _drafts(world, world.student)
+
+    response = _preview(world, draft)
+
+    assert response.status_code == 200, response.data
+    assert set(response.data) == {'to', 'subject', 'text', 'html'}
+    # The email is plain text: no HTML part is built.
+    assert response.data['html'] is None
+

@@ -7,6 +7,7 @@ Another school's invoice id is a 404.
 
 Endpoints:
   PUT  /api/billing/management/pre-billing/<invoice_id>/family/note/ → management_pre_billing_family_note
+  GET  /api/billing/management/pre-billing/<invoice_id>/family/email-preview/ → management_pre_billing_family_email_preview
 """
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -44,3 +45,32 @@ def management_pre_billing_family_note(request, invoice_id):
     except family_sending.NoteRefused as refused:
         return Response({'error': str(refused)}, status=status.HTTP_400_BAD_REQUEST)
     return Response({'note': note})
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+@management_required
+def management_pre_billing_family_email_preview(request, invoice_id):
+    """
+    GET /api/billing/management/pre-billing/<invoice_id>/family/email-preview/
+
+    The email a Send to family would send now, built by the same function as
+    the send. Makes no Helcim call and changes nothing.
+
+    200 → {"to", "subject", "text", "html"}. `html` is always null: the email
+    is plain text. A child whose invoice is not sent yet shows
+    "(link added when the invoice is sent)" where the payment link will be.
+    400 → nothing to send this month, or the family has no primary contact.
+    """
+    try:
+        family = family_sending.family_of(request.user.school, invoice_id)
+    except PreBillingInvoice.DoesNotExist:
+        return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+    try:
+        email = family_sending.preview_family_email(family)
+    except family_sending.FamilyRefused as refused:
+        return Response({'error': str(refused)}, status=refused.status)
+    return Response({
+        'to': email.to, 'subject': email.subject, 'text': email.text, 'html': email.html,
+    })
+

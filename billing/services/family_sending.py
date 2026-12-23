@@ -10,15 +10,30 @@ from dataclasses import dataclass
 from datetime import date
 
 from ..models import BillableContact, FamilyInvoiceNote, PreBillingInvoice, School
+from . import family_email
 from .family_email import family_key
+from .invoice_sending import email_child, issued_now
 
 NOTE_MAX_LENGTH = 1000
 NOTE_NOT_TEXT_ERROR = 'The note must be text.'
 NOTE_TOO_LONG_ERROR = 'The note can be at most 1,000 characters.'
+NO_CONTACT_ERROR = 'No primary billing contact for this student'
+NOTHING_TO_SEND_ERROR = 'Nothing to send: no payment is needed this month.'
 
 
 class NoteRefused(Exception):
     """The note cannot be saved as sent; the text is for management."""
+
+
+class FamilyRefused(Exception):
+    """
+    The request is refused with nothing attempted and nothing changed. The
+    text is for management; `status` is the HTTP status of the answer.
+    """
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
 
 
 def primary_contacts(student_ids):
@@ -102,3 +117,44 @@ def save_note(family, note, user):
         defaults={'note': note, 'updated_by': user},
     )
     return record.note
+
+
+def _children(family):
+    """
+    Each child of the family as the email lists them, in the page's order. A
+    child with Student Billing off is hand-billed: never sent, never listed.
+    Every figure is issued_now's: what was issued once sent, what a send would
+    issue for a draft.
+    """
+    return [
+        email_child(invoice, issued_now(invoice), family.school)
+        for invoice in family.invoices if invoice.student.student_billing_enabled
+    ]
+
+
+def family_email_now(family, preview, children=None):
+    """
+    The family's email as the database stands: to the contact the page header
+    shows, with the family's note. Reads only.
+
+    preview=True shows a fixed text where an unsent child's payment link will
+    be; preview=False refuses to build such an email (MissingPaymentLink).
+    """
+    contact = family.contact
+    if contact is None:
+        raise FamilyRefused(NO_CONTACT_ERROR)
+    return family_email.build(
+        family.school, contact, family.period_start,
+        _children(family) if children is None else children,
+        family_email.note_for(family.school, family.period_start, family.key),
+        preview,
+    )
+
+
+def preview_family_email(family):
+    """The email a Send to family would send now. No Helcim call, no write."""
+    email = family_email_now(family, preview=True)
+    if not email.to_pay:
+        raise FamilyRefused(NOTHING_TO_SEND_ERROR)
+    return email
+
