@@ -127,6 +127,7 @@ ROUTE_MANIFEST = {
     'management_send_run_cancel': MANAGEMENT_ONLY,
     'management_pre_billing_list': MANAGEMENT_ONLY,
     'management_pre_billing_detail': MANAGEMENT_ONLY,
+    'management_pre_billing_family': MANAGEMENT_ONLY,
     'management_pre_billing_send': MANAGEMENT_ONLY,
     'management_pre_billing_remove_lesson': MANAGEMENT_ONLY,
     'management_pre_billing_resend_email': MANAGEMENT_ONLY,

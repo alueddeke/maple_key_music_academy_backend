@@ -7,6 +7,7 @@ Endpoints:
   POST /api/billing/management/pre-billing/generate/         → management_pre_billing_generate
   GET  /api/billing/management/pre-billing/                   → management_pre_billing_list
   GET  /api/billing/management/pre-billing/<invoice_id>/      → management_pre_billing_detail
+  GET  /api/billing/management/pre-billing/<invoice_id>/family/ → management_pre_billing_family
   POST /api/billing/management/pre-billing/<invoice_id>/send/ → management_pre_billing_send
   POST /api/billing/management/pre-billing/send-all/          → management_pre_billing_send_all
   POST /api/billing/management/pre-billing/<invoice_id>/recall/ → management_pre_billing_recall
@@ -24,6 +25,7 @@ from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import F, OuterRef, Subquery
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -35,6 +37,7 @@ from ..models import (
     BillableContact,
     HelcimWebhookEvent,
     Lesson,
+    RecurringLessonsSchedule,
     StudentCreditAccount,
 )
 from ..services.helcim_client import HelcimClient, HelcimAPIError, payment_page_url
@@ -201,11 +204,71 @@ def _lesson_view(invoice):
     return _draft_not_from_rows(invoice, lessons)
 
 
-def _serialize_invoice(invoice):
-    """Return a dict representation of a PreBillingInvoice for API responses."""
-    contact = BillableContact.objects.filter(
-        student=invoice.student, is_primary=True
-    ).only('email').first()
+def _primary_contacts(student_ids):
+    """{student_id: primary BillableContact}, in one query."""
+    contacts = {}
+    for contact in BillableContact.objects.filter(
+        student_id__in=student_ids, is_primary=True,
+    ).only('student_id', 'email', 'first_name', 'last_name'):
+        # The model's ordering puts the newest first: the one .first() gives.
+        contacts.setdefault(contact.student_id, contact)
+    return contacts
+
+
+def _student_teachers(student_ids):
+    """
+    {student_id: [{'id', 'name'}]}: each student's active assigned teachers, in
+    one query (MAP-401). The first is the family page's default for Add
+    lesson, so the order is fixed and uses stored values only: the teachers
+    of the student's active schedules first, by schedule id, then the other
+    teachers by last name, first name and id.
+    """
+    first_schedule = (
+        RecurringLessonsSchedule.objects
+        .filter(
+            student_id=OuterRef('from_user_id'), teacher_id=OuterRef('to_user_id'),
+            is_active=True,
+        )
+        .order_by('pk').values('pk')[:1]
+    )
+    links = (
+        User.assigned_teachers.through.objects
+        .filter(
+            from_user_id__in=student_ids,
+            to_user__user_type='teacher', to_user__is_active=True,
+        )
+        .select_related('to_user')
+        .annotate(first_schedule=Subquery(first_schedule))
+        .order_by(
+            F('first_schedule').asc(nulls_last=True),
+            'to_user__last_name', 'to_user__first_name', 'to_user_id',
+        )
+    )
+    teachers = {}
+    for link in links:
+        teachers.setdefault(link.from_user_id, []).append(
+            {'id': link.to_user_id, 'name': link.to_user.get_full_name()}
+        )
+    return teachers
+
+
+def _people(invoices):
+    """
+    The contacts and teachers of the invoices' students, read once for the
+    whole response: two queries, whatever the number of invoices.
+    """
+    student_ids = {invoice.student_id for invoice in invoices}
+    return _primary_contacts(student_ids), _student_teachers(student_ids)
+
+
+def _serialize_invoice(invoice, people=None):
+    """
+    Return a dict representation of a PreBillingInvoice for API responses.
+    `people` is _people() of every invoice in the response; a response with
+    one invoice leaves it out.
+    """
+    contacts, teachers = people or _people([invoice])
+    contact = contacts.get(invoice.student_id)
     view = _lesson_view(invoice)
     # excluded_dates: the dates of excluded_lessons. The stored list is read
     # only on invoices from before MAP-400, where it is the record.
@@ -232,6 +295,9 @@ def _serialize_invoice(invoice):
             'full_name': invoice.student.get_full_name(),
             'email': invoice.student.email,
             'contact_email': contact.email if contact else invoice.student.email,
+            # MAP-401: '' when the student has no contact, [] when no teacher.
+            'contact_name': contact.get_full_name() if contact else '',
+            'teachers': teachers.get(invoice.student_id, []),
         },
     }
 
@@ -350,7 +416,9 @@ def management_pre_billing_list(request):
     if period is not None:
         period_start, period_end = period
         qs = qs.filter(period_start__range=(period_start, period_end))
-    return Response([_serialize_invoice(i) for i in qs])
+    invoices = list(qs)
+    people = _people(invoices)
+    return Response([_serialize_invoice(i, people) for i in invoices])
 
 
 @api_view(['GET'])
@@ -378,6 +446,72 @@ def management_pre_billing_detail(request, invoice_id):
         lesson_rows.sync_student_months(invoice.student, invoice.school, invoice.period_start)
         invoice.refresh_from_db()
     return Response(_serialize_invoice(invoice))
+
+
+def _family_email(invoice, contacts):
+    """What makes two invoices one family: the contact email, as the record's
+    `student.contact_email` gives it, without outer spaces and in lower case."""
+    contact = contacts.get(invoice.student_id)
+    return (contact.email if contact else invoice.student.email).strip().lower()
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+@management_required
+def management_pre_billing_family(request, invoice_id):
+    """
+    GET /api/billing/management/pre-billing/<invoice_id>/family/
+
+    The invoices of one family for one month (MAP-401): this invoice and every
+    invoice of the same school and month with the same contact email. The
+    email is never in a URL. Another school's invoice id is a 404.
+
+    200 → {"contact": {"name", "email"}, "invoices": [<invoice record>, ...]},
+    ordered by the student's full name, then the invoice id. `contact` is the
+    primary contact of the first student in that order who has one, so the
+    header is the same whichever sibling's invoice opens the page; with no
+    contact at all the name is "" and the email is the student's own.
+
+    As on the single invoice, opening a draft first adds the schedules'
+    missing lessons to the teachers' months (MAP-400).
+    """
+    invoices = PreBillingInvoice.objects.filter(
+        school=request.user.school,
+    ).select_related('student', 'school')
+    try:
+        opened = invoices.get(id=invoice_id)
+    except PreBillingInvoice.DoesNotExist:
+        return Response({'error': 'Invoice not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    month = list(invoices.filter(period_start=opened.period_start))
+    contacts = _primary_contacts({invoice.student_id for invoice in month})
+    email = _family_email(opened, contacts)
+    family = sorted(
+        (invoice for invoice in month if _family_email(invoice, contacts) == email),
+        key=lambda invoice: (invoice.student.get_full_name().casefold(), invoice.pk),
+    )
+
+    synced = set()
+    for invoice in family:
+        if invoice.status == 'draft' and lesson_rows.reads_rows(invoice):
+            lesson_rows.sync_student_months(
+                invoice.student, invoice.school, invoice.period_start, synced,
+            )
+            invoice.refresh_from_db()
+
+    people = (contacts, _student_teachers({invoice.student_id for invoice in family}))
+    first = next(
+        (contacts[invoice.student_id] for invoice in family if invoice.student_id in contacts),
+        None,
+    )
+    contact = (
+        {'name': first.get_full_name(), 'email': first.email.strip()} if first is not None
+        else {'name': '', 'email': family[0].student.email.strip()}
+    )
+    return Response({
+        'contact': contact,
+        'invoices': [_serialize_invoice(invoice, people) for invoice in family],
+    })
 
 
 @api_view(['POST'])

@@ -1,6 +1,6 @@
 from django.urls import path
 from . import views
-from .views.pre_billing import management_pre_billing_recall
+from .views.pre_billing import management_pre_billing_family, management_pre_billing_recall
 
 #function as endpoints for the billing app
 
@@ -113,6 +113,8 @@ urlpatterns = [
     path('management/send-runs/<int:run_id>/cancel/', views.management_send_run_cancel, name='management_send_run_cancel'),
     path('management/pre-billing/', views.management_pre_billing_list, name='management_pre_billing_list'),
     path('management/pre-billing/<int:invoice_id>/', views.management_pre_billing_detail, name='management_pre_billing_detail'),
+    # MAP-401: the family page. The contact email is never part of a URL.
+    path('management/pre-billing/<int:invoice_id>/family/', management_pre_billing_family, name='management_pre_billing_family'),
     path('management/pre-billing/<int:invoice_id>/send/', views.management_pre_billing_send, name='management_pre_billing_send'),
     path('management/pre-billing/<int:invoice_id>/remove-lesson/', views.management_pre_billing_remove_lesson, name='management_pre_billing_remove_lesson'),
     path('management/pre-billing/<int:invoice_id>/resend-email/', views.management_pre_billing_resend_email, name='management_pre_billing_resend_email'),
