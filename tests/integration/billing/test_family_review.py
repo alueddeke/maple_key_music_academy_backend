@@ -173,7 +173,7 @@ def test_family_view_groups_siblings_by_primary_contact_email(world):
     response = _family(world, invoice['two'].pk)
 
     assert response.status_code == 200, response.data
-    assert set(response.data) == {'contact', 'invoices'}
+    assert set(response.data) == {'contact', 'invoices', 'note'}
     # The first child, in the order of the response, who has a contact.
     assert response.data['contact'] == {'name': 'P one', 'email': 'parent.one@rows.test'}
     assert [record['id'] for record in response.data['invoices']] == [i.pk for i in family]

@@ -9,7 +9,6 @@ Endpoints:
   GET  /api/billing/management/pre-billing/<invoice_id>/      → management_pre_billing_detail
   GET  /api/billing/management/pre-billing/<invoice_id>/family/ → management_pre_billing_family
   POST /api/billing/management/pre-billing/<invoice_id>/send/ → management_pre_billing_send
-  POST /api/billing/management/pre-billing/send-all/          → management_pre_billing_send_all
   POST /api/billing/management/pre-billing/<invoice_id>/recall/ → management_pre_billing_recall
 
 Architectural constraint (STATE.md hard rule, T-19-03-06):
@@ -43,6 +42,11 @@ from ..models import (
 from ..services.helcim_client import HelcimClient, HelcimAPIError, payment_page_url
 from ..services.email_service import PreBillingEmailService
 from ..services import lesson_rows
+from ..services.family_email import note_for as _note_for
+from ..services.family_sending import (
+    family_of as _family_of,
+    primary_contacts as _primary_contacts,
+)
 from ..services.invoice_sending import (
     InvoiceSendConflict,
     credit_discount as _credit_discount,
@@ -202,17 +206,6 @@ def _lesson_view(invoice):
     if invoice.student.student_billing_enabled and not lessons:
         return _draft_from_rows(invoice)
     return _draft_not_from_rows(invoice, lessons)
-
-
-def _primary_contacts(student_ids):
-    """{student_id: primary BillableContact}, in one query."""
-    contacts = {}
-    for contact in BillableContact.objects.filter(
-        student_id__in=student_ids, is_primary=True,
-    ).only('student_id', 'email', 'first_name', 'last_name'):
-        # The model's ordering puts the newest first: the one .first() gives.
-        contacts.setdefault(contact.student_id, contact)
-    return contacts
 
 
 def _student_teachers(student_ids):
@@ -448,13 +441,6 @@ def management_pre_billing_detail(request, invoice_id):
     return Response(_serialize_invoice(invoice))
 
 
-def _family_email(invoice, contacts):
-    """What makes two invoices one family: the contact email, as the record's
-    `student.contact_email` gives it, without outer spaces and in lower case."""
-    contact = contacts.get(invoice.student_id)
-    return (contact.email if contact else invoice.student.email).strip().lower()
-
-
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 @management_required
@@ -466,51 +452,42 @@ def management_pre_billing_family(request, invoice_id):
     invoice of the same school and month with the same contact email. The
     email is never in a URL. Another school's invoice id is a 404.
 
-    200 → {"contact": {"name", "email"}, "invoices": [<invoice record>, ...]},
-    ordered by the student's full name, then the invoice id. `contact` is the
-    primary contact of the first student in that order who has one, so the
-    header is the same whichever sibling's invoice opens the page; with no
+    200 → {"contact": {"name", "email"}, "invoices": [<invoice record>, ...],
+    "note": "<the office's note to this family for the month, '' when none>"},
+    invoices ordered by the student's full name, then the invoice id. `contact`
+    is the primary contact of the first student in that order who has one, so
+    the header is the same whichever sibling's invoice opens the page; with no
     contact at all the name is "" and the email is the student's own.
 
     As on the single invoice, opening a draft first adds the schedules'
     missing lessons to the teachers' months (MAP-400).
     """
-    invoices = PreBillingInvoice.objects.filter(
-        school=request.user.school,
-    ).select_related('student', 'school')
     try:
-        opened = invoices.get(id=invoice_id)
+        family = _family_of(request.user.school, invoice_id)
     except PreBillingInvoice.DoesNotExist:
         return Response({'error': 'Invoice not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    month = list(invoices.filter(period_start=opened.period_start))
-    contacts = _primary_contacts({invoice.student_id for invoice in month})
-    email = _family_email(opened, contacts)
-    family = sorted(
-        (invoice for invoice in month if _family_email(invoice, contacts) == email),
-        key=lambda invoice: (invoice.student.get_full_name().casefold(), invoice.pk),
-    )
-
     synced = set()
-    for invoice in family:
+    for invoice in family.invoices:
         if invoice.status == 'draft' and lesson_rows.reads_rows(invoice):
             lesson_rows.sync_student_months(
                 invoice.student, invoice.school, invoice.period_start, synced,
             )
             invoice.refresh_from_db()
 
-    people = (contacts, _student_teachers({invoice.student_id for invoice in family}))
-    first = next(
-        (contacts[invoice.student_id] for invoice in family if invoice.student_id in contacts),
-        None,
+    people = (
+        family.contacts,
+        _student_teachers({invoice.student_id for invoice in family.invoices}),
     )
+    first = family.contact
     contact = (
         {'name': first.get_full_name(), 'email': first.email.strip()} if first is not None
-        else {'name': '', 'email': family[0].student.email.strip()}
+        else {'name': '', 'email': family.invoices[0].student.email.strip()}
     )
     return Response({
         'contact': contact,
-        'invoices': [_serialize_invoice(invoice, people) for invoice in family],
+        'invoices': [_serialize_invoice(invoice, people) for invoice in family.invoices],
+        'note': _note_for(family.school, family.period_start, family.key),
     })
 
 
