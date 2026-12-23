@@ -1778,7 +1778,7 @@ def _generate_teacher_invoice_locked(request, batch_id, ledger, CreditTransactio
     for item in batch.lesson_items.filter(
         status='forfeited', student__student_billing_enabled=True,
     ):
-        charge = item.student_rate * item.duration
+        charge = item.calculate_student_charge()
         if charge <= Decimal('0.00'):
             continue
         if CreditTransaction.objects.filter(
@@ -2264,7 +2264,7 @@ def management_approve_batch(request, batch_id):
                     + forfeited_items_by_student.get(student, [])
                 )
                 for item in charged_items:
-                    lesson_amount = item.student_rate * item.duration
+                    lesson_amount = item.calculate_student_charge()
                     charge = min(account.balance, lesson_amount)
                     if charge > Decimal('0.00'):
                         ledger.post(
