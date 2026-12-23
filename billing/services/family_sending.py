@@ -6,19 +6,60 @@ email, without outer spaces and in lower case: the primary contact's, or the
 student's own when the student has no contact. family_of is the one place
 that decides it, so the family page and the note cannot disagree.
 """
+import hashlib
+import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
+from time import monotonic
 
-from ..models import BillableContact, FamilyInvoiceNote, PreBillingInvoice, School
+from django.db import Error as DatabaseError
+from django.db import connection
+
+from ..models import (
+    BillableContact,
+    FamilyInvoiceNote,
+    InvoiceSendRun,
+    PreBillingInvoice,
+    School,
+)
 from . import family_email
+from .email_service import PreBillingEmailService
 from .family_email import family_key
-from .invoice_sending import email_child, issued_now
+from .helcim_client import HelcimAPIError
+from .invoice_sending import (
+    InvoiceHasNoLessons,
+    InvoiceSendConflict,
+    InvoiceZeroBalance,
+    email_child,
+    issued_now,
+    send_single_invoice,
+)
+
+logger = logging.getLogger(__name__)
 
 NOTE_MAX_LENGTH = 1000
 NOTE_NOT_TEXT_ERROR = 'The note must be text.'
 NOTE_TOO_LONG_ERROR = 'The note can be at most 1,000 characters.'
 NO_CONTACT_ERROR = 'No primary billing contact for this student'
 NOTHING_TO_SEND_ERROR = 'Nothing to send: no payment is needed this month.'
+ALREADY_SENT_ERROR = (
+    "This family's invoices are already sent. Use Resend email to send the email again."
+)
+BEING_SENT_ERROR = 'This family is being sent right now. Wait a moment, then reload the page.'
+SEND_RUN_LIVE_ERROR = 'A send run is in progress for this month. Wait for it to finish.'
+OUT_OF_TIME_ERROR = 'Not sent yet: the send ran out of time. Press Send to family again.'
+# The single send's sentence for an invoice it cannot take.
+NOT_SENDABLE_ERROR = 'Only draft invoices (or an unresolved send) can be sent'
+
+# No child is started later than this into a family send. A Helcim call times
+# out at 10 seconds and a child can need three (customer, lookup, create); the
+# web server ends a request at 120 seconds.
+SEND_BUDGET_SECONDS = 80
+
+# A send run that is still working through the month's invoices: the statuses
+# of InvoiceSendRun's one_live_send_run_per_period constraint.
+LIVE_RUN_STATUSES = ('queued', 'running')
 
 
 class NoteRefused(Exception):
@@ -119,6 +160,12 @@ def save_note(family, note, user):
     return record.note
 
 
+def _on_student_billing(family):
+    return [
+        invoice for invoice in family.invoices if invoice.student.student_billing_enabled
+    ]
+
+
 def _children(family):
     """
     Each child of the family as the email lists them, in the page's order. A
@@ -128,7 +175,7 @@ def _children(family):
     """
     return [
         email_child(invoice, issued_now(invoice), family.school)
-        for invoice in family.invoices if invoice.student.student_billing_enabled
+        for invoice in _on_student_billing(family)
     ]
 
 
@@ -157,4 +204,193 @@ def preview_family_email(family):
     if not email.to_pay:
         raise FamilyRefused(NOTHING_TO_SEND_ERROR)
     return email
+
+
+# ---------------------------------------------------------------------------
+# Send to family
+# ---------------------------------------------------------------------------
+
+def _guard_key(family):
+    text = f'family-send:{family.school.pk}:{family.period_start.isoformat()}:{family.key}'
+    return int(hashlib.sha256(text.encode()).hexdigest()[:15], 16)
+
+
+@contextmanager
+def family_guard(family):
+    """
+    The family send takes a guard so two sends of one family cannot run at
+    once: FamilyRefused (409) when another request holds it.
+
+    A Postgres session advisory lock on school, month and family, tried
+    without waiting. The connection holds it, not a transaction, so it spans
+    the Helcim and email calls with no transaction open and no row locked. It
+    is released in `finally`; the database also drops it when the connection
+    closes, which every request's does.
+    """
+    key = _guard_key(family)
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_try_advisory_lock(%s)', [key])
+        (taken,) = cursor.fetchone()
+    if not taken:
+        raise FamilyRefused(BEING_SENT_ERROR, status=409)
+    try:
+        yield
+    finally:
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
+        except DatabaseError:
+            # The connection is gone, and its locks went with it.
+            logger.warning('Family guard %s not released by hand', key, exc_info=True)
+
+
+def _sendable(invoice):
+    """A draft, or a send left unresolved: what the single send accepts."""
+    return invoice.status == 'draft' or (
+        invoice.status == 'sending' and invoice.send_outcome == 'unknown'
+    )
+
+
+def _failure(invoice_id, error):
+    return {'invoice_id': invoice_id, 'error': error}
+
+
+def _refuse_before_sending(family):
+    """Refusals that need no look at the amounts. Nothing is changed."""
+    if family.contact is None or any(
+        _sendable(invoice) and invoice.student_id not in family.contacts
+        for invoice in _on_student_billing(family)
+    ):
+        raise FamilyRefused(NO_CONTACT_ERROR)
+    if InvoiceSendRun.objects.filter(
+        school=family.school, period_start=family.period_start, status__in=LIVE_RUN_STATUSES,
+    ).exists():
+        raise FamilyRefused(SEND_RUN_LIVE_ERROR, status=409)
+
+
+def _refuse_nothing_to_do(family, email, created):
+    """
+    Nothing to send: no listed child has an amount owing. Already sent: every
+    such child has its link, this call created none of them, and each
+    invoice's link has reached the contact.
+    """
+    if not email.to_pay:
+        raise FamilyRefused(NOTHING_TO_SEND_ERROR)
+    invoices = {invoice.pk: invoice for invoice in family.invoices}
+    if not created and all(
+        child.payment_url and invoices[child.invoice_id].email_sent for child in email.to_pay
+    ):
+        raise FamilyRefused(ALREADY_SENT_ERROR)
+
+
+def _send_children(family, needing):
+    """
+    Create the Helcim invoice of each child who still needs one, in the page's
+    order, without emailing. One child at a time through the single send, so
+    no two invoice rows are ever locked together and no row is locked during
+    a Helcim call. A failure does not stop the loop: a retry then has less to
+    do.
+
+    `needing` holds the invoice ids that asked for a payment when the send
+    began. Returns (ids sent now, failures).
+    """
+    started = monotonic()
+    sent, failed = [], []
+    for invoice in _on_student_billing(family):
+        if not _sendable(invoice):
+            continue
+        if monotonic() - started > SEND_BUDGET_SECONDS:
+            if invoice.pk in needing:
+                failed.append(_failure(invoice.pk, OUT_OF_TIME_ERROR))
+            continue
+        try:
+            send_single_invoice(invoice, family.school, send_email=False)
+        except (InvoiceZeroBalance, InvoiceHasNoLessons):
+            # $0.00: stays a draft and is listed without a link. No lessons:
+            # left out of the email. Neither is a failure.
+            continue
+        except InvoiceSendConflict as conflict:
+            # Sent from somewhere else meanwhile? Then its link is there.
+            if not PreBillingInvoice.objects.filter(
+                pk=invoice.pk, status__in=('sent', 'adjusted', 'paid'),
+            ).exists():
+                failed.append(_failure(invoice.pk, str(conflict)))
+        except BillableContact.DoesNotExist:
+            failed.append(_failure(invoice.pk, NO_CONTACT_ERROR))
+        except HelcimAPIError as error:
+            # The child stays sending/unknown: the next send looks its number
+            # up at Helcim before creating anything (MAP-185).
+            logger.error('Helcim error sending invoice %s of a family: %s', invoice.pk, error)
+            failed.append(_failure(invoice.pk, str(error)))
+        else:
+            sent.append(invoice.pk)
+    return sent, failed
+
+
+def _record_email(family, email, ok, error):
+    """
+    One fact per invoice: "this invoice's payment link reached the contact".
+    Written on every invoice whose link the email carried, one row at a time
+    through the model, so each gets its history row and no two invoice rows
+    are locked together.
+    """
+    carried = {child.invoice_id for child in email.to_pay}
+    for invoice in family.invoices:
+        if invoice.pk in carried:
+            invoice.email_sent = ok
+            invoice.email_error = error
+            invoice.save(update_fields=['email_sent', 'email_error', 'updated_at'])
+
+
+def _send_email(family, children):
+    """Send the family's one email and record the result. Returns (ok, error)."""
+    email = family_email_now(family, preview=False, children=children)
+    ok, message = PreBillingEmailService.send_payment_request(email, family.school)
+    error = '' if ok else message
+    _record_email(family, email, ok, error)
+    return ok, error
+
+
+def send_family(school, invoice_id):
+    """
+    Send to family: a Helcim invoice for each child who needs one, then one
+    email that lists every child. Also the retry: a child already sent is not
+    touched, an unresolved one is looked up at Helcim first, and when only the
+    email is missing only the email is sent.
+
+    Returns {'sent': [ids of the invoices this call sent], 'failed':
+    [{'invoice_id', 'error'}], 'email_sent', 'email_error'}. No email goes out
+    while any child has failed.
+
+    Raises PreBillingInvoice.DoesNotExist (not this school's invoice) and
+    FamilyRefused: in both cases nothing was attempted and nothing changed.
+
+    Runs in the request, with no transaction around it: every Helcim call and
+    the email call happen outside any transaction.
+    """
+    family = family_of(school, invoice_id)
+    _refuse_before_sending(family)
+    with family_guard(family):
+        # Read again under the guard: an earlier send may have just finished.
+        family = family_of(school, invoice_id)
+        email = family_email_now(family, preview=True)
+        _refuse_nothing_to_do(family, email, created=())
+        needing = {child.invoice_id for child in email.to_pay if not child.payment_url}
+
+        sent, failed = _send_children(family, needing)
+
+        family = family_of(school, invoice_id)
+        children = _children(family)
+        email = family_email_now(family, preview=True, children=children)
+        failed_ids = {failure['invoice_id'] for failure in failed}
+        failed += [
+            _failure(child.invoice_id, NOT_SENDABLE_ERROR)
+            for child in email.to_pay
+            if not child.payment_url and child.invoice_id not in failed_ids
+        ]
+        if failed:
+            return {'sent': sent, 'failed': failed, 'email_sent': False, 'email_error': ''}
+        _refuse_nothing_to_do(family, email, created=sent)
+        ok, error = _send_email(family, children)
+        return {'sent': sent, 'failed': [], 'email_sent': ok, 'email_error': error}
 

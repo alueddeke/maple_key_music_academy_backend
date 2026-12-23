@@ -10,6 +10,7 @@ month being invoiced, `THIS` an earlier one. Prices come from the school's
 settings. Helcim is an in-memory fake; the emails are read from Django's test
 outbox, so each test sees the message handed to the provider.
 """
+import threading
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
@@ -18,7 +19,7 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.core.management import call_command
-from django.db import transaction
+from django.db import connection, transaction
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -36,8 +37,10 @@ from billing.models import (
     StudentCreditAccount,
 )
 from billing.services import ledger
+from billing.services.email_service import PreBillingEmailService
 from billing.services.family_email import LINK_PLACEHOLDER, REPLACES_EARLIER
-from billing.services.helcim_client import payment_page_url
+from billing.services.family_sending import SEND_BUDGET_SECONDS
+from billing.services.helcim_client import HelcimAPIError, payment_page_url
 from tests.integration.billing.test_lesson_rows_truth import NEXT, THIS, World
 from tests.integration.billing.test_pre_billing_recall import FakeHelcim
 
@@ -50,6 +53,60 @@ NOTE_TOO_LONG = {'error': 'The note can be at most 1,000 characters.'}
 NOTE_LIMIT = 1000
 NO_CONTACT = {'error': 'No primary billing contact for this student'}
 NOTHING_TO_SEND = {'error': 'Nothing to send: no payment is needed this month.'}
+ALREADY_SENT = {
+    'error': "This family's invoices are already sent. Use Resend email to send the email again."
+}
+BEING_SENT = {
+    'error': 'This family is being sent right now. Wait a moment, then reload the page.'
+}
+SEND_RUN_LIVE = {'error': 'A send run is in progress for this month. Wait for it to finish.'}
+OUT_OF_TIME = 'Not sent yet: the send ran out of time. Press Send to family again.'
+HELCIM_DOWN = 'Helcim is not answering'
+EMAIL_DOWN = 'Failed to send email: provider down'
+
+
+class Helcim(FakeHelcim):
+    """FakeHelcim that can refuse a child's invoice, or lose the answer to it."""
+
+    def __init__(self):
+        super().__init__()
+        self.down_for = set()     # invoice ids whose create Helcim refuses
+        self.silent_for = set()   # invoice ids created at Helcim without an answer
+        self.on_call = None       # called with the method's name at every call
+        self.issued = {}          # invoice number → (line items, discount)
+
+    def _seen(self, name):
+        if self.on_call is not None:
+            self.on_call(name)
+
+    def create_customer(self, contact_name):
+        self._seen('create_customer')
+        return super().create_customer(contact_name)
+
+    def get_invoice_by_number(self, invoice_number):
+        self._seen('get_invoice_by_number')
+        return super().get_invoice_by_number(invoice_number)
+
+    def create_invoice(self, currency, line_items, customer_id=None, discount=None,
+                       invoice_number=None):
+        self._seen('create_invoice')
+        invoice_id = int(invoice_number[2:].split('-')[0])
+        if invoice_id in self.down_for:
+            self.calls.append(('create_invoice', invoice_number))
+            raise HelcimAPIError(HELCIM_DOWN, status_code=503)
+        response = super().create_invoice(
+            currency, line_items, customer_id, discount, invoice_number)
+        self.issued[invoice_number] = (line_items, discount)
+        if invoice_id in self.silent_for:
+            raise HelcimAPIError('Helcim request timed out')
+        return response
+
+    def calls_for(self, invoice):
+        """The calls that named one of this invoice's Helcim numbers."""
+        return [
+            call for call in self.calls
+            if call[0] != 'create_customer' and str(call[1]).startswith(f'MK{invoice.pk}-')
+        ]
 
 
 @pytest.fixture
@@ -60,7 +117,7 @@ def world(school, school_settings, teacher_user, management_user):
 @pytest.fixture
 def helcim():
     """Helcim as an in-memory fake, at the send service and at the views."""
-    fake = FakeHelcim()
+    fake = Helcim()
     with patch('billing.services.invoice_sending.HelcimClient', fake), \
             patch('billing.views.pre_billing.HelcimClient', fake):
         yield fake
@@ -159,6 +216,39 @@ def _state():
 
 def _preview(world, invoice):
     return world.mgmt.get(_url('management_pre_billing_family_email_preview', invoice))
+
+
+def _send_family(world, invoice):
+    return _post(world, 'management_pre_billing_family_send', invoice)
+
+
+def _sent_family(world, invoice):
+    response = _send_family(world, invoice)
+    assert response.status_code == 200, response.data
+    assert response.data['failed'] == [] and response.data['email_sent'] is True, response.data
+    return response.data
+
+
+def _result(sent=(), failed=(), email_sent=False, email_error=''):
+    return {
+        'sent': [invoice.pk for invoice in sent],
+        'failed': [{'invoice_id': invoice.pk, 'error': error} for invoice, error in failed],
+        'email_sent': email_sent, 'email_error': email_error,
+    }
+
+
+def _fresh(*invoices):
+    for invoice in invoices:
+        invoice.refresh_from_db()
+    return invoices
+
+
+def _advisory_locks():
+    """Advisory locks this connection holds: the family guard is one."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()")
+        return cursor.fetchone()[0]
 
 
 def _block(text, student):
@@ -411,6 +501,537 @@ def test_preview_makes_no_helcim_call_and_no_write(world, helcim):
     assert _state() == before
 
 
+def test_preview_equals_the_sent_email_except_the_links(world, helcim):
+    first, second = _drafts(world, world.student, _sibling(world))
+    _save_note(world, first, 'First line.\nSecond line.')
+    preview = _preview(world, first).data
+
+    _sent_family(world, first)
+
+    (message,) = mail.outbox
+    assert (message.to, message.subject) == ([preview['to']], preview['subject'])
+    assert preview['text'].count(LINK_PLACEHOLDER) == 2
+    without_links = message.body
+    for invoice in (first, second):
+        assert without_links.count(_link(invoice)) == 1
+        without_links = without_links.replace(_link(invoice), LINK_PLACEHOLDER)
+    assert without_links == preview['text']
+    # Once sent, the preview is the email, links included.
+    assert _preview(world, second).data['text'] == message.body
+
+
+# ---------------------------------------------------------------------------
+# Send to family (Requirements 3 to 5)
+# ---------------------------------------------------------------------------
+
+def test_family_send_creates_one_helcim_invoice_per_child_and_one_email(world, helcim):
+    contact = _name_contact(world.student)
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+
+    response = _send_family(world, second)
+
+    assert response.status_code == 200, response.data
+    assert response.data == _result(sent=[first, second], email_sent=True)
+    assert [name for name, *_ in helcim.calls] == ['create_invoice', 'create_invoice']
+    assert len(helcim.calls_for(first)) == len(helcim.calls_for(second)) == 1
+    for invoice in _fresh(first, second):
+        assert (invoice.status, invoice.send_outcome) == ('sent', 'sent')
+    (message,) = mail.outbox
+    assert message.to == [contact.email]
+    assert _block(message.body, world.student)[-1] == f'  Pay online: {_link(first)}'
+    assert _block(message.body, two)[-1] == f'  Pay online: {_link(second)}'
+    assert _link(first) != _link(second)
+
+
+def test_family_email_amounts_are_what_each_child_was_issued(world, helcim):
+    """No figure is worked out for the email: each is the child's issued amount,
+    which is also what Helcim asks for; the total is their sum."""
+    two = _sibling(world)
+    world.row(NEXT, day=17, student=two)
+    _cover_with_credit(world, two, world.rate / 2)
+    first, second = _drafts(world, world.student, two)
+
+    _sent_family(world, first)
+
+    (message,) = mail.outbox
+    for invoice, student in zip(_fresh(first, second), (world.student, two)):
+        lines, discount = helcim.issued[invoice.helcim_invoice_number]
+        asked = sum(Decimal(str(line['price'])) for line in lines)
+        asked -= Decimal(str(discount['amount'])) if discount else 0
+        assert asked == invoice.amount
+        assert f'  Amount due: ${invoice.amount:.2f}' in _block(message.body, student)
+    assert f'  Credit applied: ${world.rate / 2:.2f}' in _block(message.body, two)
+    assert f'Family total: ${first.amount + second.amount:.2f}' in _paragraphs(message)
+
+
+def test_family_send_marks_email_sent_on_every_listed_invoice(world, helcim):
+    """Written on each invoice whose link the email carried, through the model:
+    a paid sibling and a $0.00 sibling carry no link and are not written."""
+    two, paid_child, covered = _sibling(world), _sibling(world, 'paid'), _sibling(world, 'zero')
+    first, second, zero = _drafts(world, world.student, two, covered)
+    _cover_with_credit(world, covered, world.rate)
+    paid = world.invoice(NEXT, 'paid', world.rate, student=paid_child)
+    PreBillingInvoice.objects.filter(pk__in=[first.pk, second.pk]).update(email_error='stale')
+    untouched = [(i.updated_at, i.history.count()) for i in _fresh(paid, zero)]
+
+    _sent_family(world, first)
+
+    for invoice in _fresh(first, second):
+        assert (invoice.email_sent, invoice.email_error) == (True, '')
+        latest = invoice.history.first()
+        assert (latest.email_sent, latest.email_error, latest.status) == (True, '', 'sent')
+    assert [(i.updated_at, i.history.count()) for i in _fresh(paid, zero)] == untouched
+    assert (zero.status, zero.email_sent) == ('draft', False)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_family_send_helcim_and_email_calls_are_outside_any_transaction(world, helcim):
+    """Customer, create, the retry's lookup and the email: none inside a transaction."""
+    first, second = _drafts(world, world.student, _sibling(world))
+    BillableContact.objects.update(helcim_customer_id='')
+    seen = []
+    helcim.on_call = lambda name: seen.append((name, connection.in_atomic_block))
+    helcim.silent_for = {second.pk}
+    send_email = PreBillingEmailService.send_payment_request
+
+    def emailed(email, school):
+        seen.append(('email', connection.in_atomic_block))
+        return send_email(email, school)
+
+    with patch.object(PreBillingEmailService, 'send_payment_request', side_effect=emailed):
+        half = _send_family(world, first)
+        done = _send_family(world, first)
+
+    assert half.data == _result(sent=[first], failed=[(second, 'Helcim request timed out')])
+    assert done.data == _result(sent=[second], email_sent=True)
+    assert {name for name, _ in seen} == {
+        'create_customer', 'create_invoice', 'get_invoice_by_number', 'email'}
+    assert not any(in_transaction for _, in_transaction in seen)
+    assert len(mail.outbox) == 1
+
+
+def test_greeting_uses_the_page_header_contact_when_sibling_contacts_differ(world, helcim):
+    """Two contact records with one email: the email greets the one the page
+    header shows, whichever child's invoice the send names."""
+    two = _sibling(world)
+    _name_contact(world.student, 'Pat', 'Parent')
+    _name_contact(two, 'Sam', 'Parent')
+    first, second = _drafts(world, world.student, two)
+    header = _family(world, second)['contact']
+
+    _sent_family(world, second)
+
+    (message,) = mail.outbox
+    assert header['name'] == _contact(world.student).get_full_name()
+    assert _paragraphs(message)[0] == f'Dear {_contact(world.student).first_name},'
+    assert message.to == [header['email']]
+
+
+def test_student_billing_off_child_is_not_sent_and_not_listed(world, helcim):
+    hand_billed = _sibling(world, 'hand', enabled=False)
+    (first,) = _drafts(world, world.student)
+    other = world.invoice(NEXT, 'draft', world.rate, student=hand_billed)
+    before = PreBillingInvoice.objects.filter(pk=other.pk).values().get()
+
+    response = _send_family(world, other)
+
+    assert response.data == _result(sent=[first], email_sent=True)
+    assert helcim.calls_for(other) == []
+    assert PreBillingInvoice.objects.filter(pk=other.pk).values().get() == before
+    (message,) = mail.outbox
+    assert hand_billed.get_full_name() not in message.body
+    assert 'total' not in message.body.lower()   # one child listed
+
+
+def test_paid_sibling_is_named_as_paid_and_not_added_to_the_total(world, helcim):
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    _sent_family(world, first)
+    paid_link = _link(first)
+    PreBillingInvoice.objects.filter(pk=first.pk).update(status='paid')
+    assert _post(world, 'management_pre_billing_recall', second).status_code == 200
+    mail.outbox.clear()
+
+    response = _send_family(world, first)
+
+    assert response.data == _result(sent=[second], email_sent=True)
+    (message,) = mail.outbox
+    assert _block(message.body, world.student) == [
+        f'{world.student.get_full_name()} — Paid. Thank you.']
+    assert paid_link not in message.body
+    assert f'Total still to pay: ${_fresh(second)[0].amount:.2f}' in _paragraphs(message)
+
+
+# ---------------------------------------------------------------------------
+# A send that fails part of the way, and its retry (Requirement 4)
+# ---------------------------------------------------------------------------
+
+def _half_sent(world, helcim):
+    """Two children; Helcim takes the first and refuses the second."""
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    helcim.down_for = {second.pk}
+    response = _send_family(world, first)
+    assert response.status_code == 200, response.data
+    return first, second, response.data
+
+
+def test_family_send_response_names_the_failed_child(world, helcim):
+    first, second, result = _half_sent(world, helcim)
+
+    assert result == _result(sent=[first], failed=[(second, HELCIM_DOWN)])
+
+
+def test_no_email_when_one_child_fails_and_retry_sends_once(world, helcim):
+    first, second, _ = _half_sent(world, helcim)
+
+    assert mail.outbox == []
+    _fresh(first, second)
+    assert (first.status, first.email_sent) == ('sent', False)
+    assert (second.status, second.send_outcome, second.payment_token) == ('sending', 'unknown', '')
+
+    helcim.down_for = set()
+    retry = _send_family(world, second)
+
+    assert retry.data == _result(sent=[second], email_sent=True)
+    (message,) = mail.outbox
+    assert _link(first) in message.body and _link(second) in message.body
+    assert all(invoice.email_sent for invoice in _fresh(first, second))
+
+
+def test_retry_does_not_touch_the_child_already_sent(world, helcim):
+    first, second, _ = _half_sent(world, helcim)
+    helcim_side = ('helcim_invoice_id', 'helcim_invoice_number', 'payment_token', 'amount',
+                   'issued_items', 'status', 'send_outcome', 'send_attempt_id')
+    before = PreBillingInvoice.objects.filter(pk=first.pk).values(*helcim_side).get()
+    calls = helcim.calls_for(first)
+
+    helcim.down_for = set()
+    _sent_family(world, first)
+
+    assert helcim.calls_for(first) == calls == [('create_invoice', before['helcim_invoice_number'])]
+    assert PreBillingInvoice.objects.filter(pk=first.pk).values(*helcim_side).get() == before
+
+
+def test_retry_looks_up_the_unresolved_child_before_creating(world, helcim):
+    """Helcim made the second child's invoice but the answer was lost: the
+    retry finds it by its number and adopts it, creating nothing."""
+    first, second = _drafts(world, world.student, _sibling(world))
+    helcim.silent_for = {second.pk}
+    half = _send_family(world, first)
+    assert half.data == _result(sent=[first], failed=[(second, 'Helcim request timed out')])
+    (lost,) = helcim.calls_for(second)
+    assert lost[0] == 'create_invoice'
+
+    retry = _send_family(world, first)
+
+    assert retry.data == _result(sent=[second], email_sent=True)
+    assert helcim.calls_for(second) == [lost, ('get_invoice_by_number', lost[1])]
+    second.refresh_from_db()
+    assert (second.status, second.helcim_invoice_number) == ('sent', lost[1])
+    assert second.payment_token == helcim.invoices[lost[1]]['token']
+    (message,) = mail.outbox
+    assert _link(second) in message.body
+
+
+def test_child_left_in_sending_keeps_its_lines_until_the_retry_succeeds(world, helcim):
+    """A send Helcim refuses after the claim leaves the child in `sending`
+    with its lines stored. A retry Helcim refuses again changes nothing and
+    emails nothing; the retry that succeeds issues the stored lines."""
+    first, second, _ = _half_sent(world, helcim)
+    second.refresh_from_db()
+    two = second.student
+    stored = (second.issued_items, second.amount, second.issued_balance_owing)
+    world.row(NEXT, day=20, student=two)   # the teacher's month moves on
+
+    again = _send_family(world, first)
+
+    assert again.data == _result(failed=[(second, HELCIM_DOWN)])
+    assert mail.outbox == []
+    second.refresh_from_db()
+    assert (second.status, second.send_outcome) == ('sending', 'unknown')
+    assert (second.issued_items, second.amount, second.issued_balance_owing) == stored
+
+    helcim.down_for = set()
+    done = _send_family(world, first)
+
+    assert done.data == _result(sent=[second], email_sent=True)
+    second.refresh_from_db()
+    lines, _ = helcim.issued[second.helcim_invoice_number]
+    assert [line['sku'] for line in lines] == [f"LESSON-{item['id']}" for item in stored[0]]
+    assert (second.issued_items, second.amount) == stored[:2]
+    (message,) = mail.outbox
+    block = _block(message.body, two)
+    assert len([line for line in block if line.endswith(' minutes')]) == len(stored[0])
+    assert f'  Amount due: ${stored[1]:.2f}' in block
+
+
+def test_email_failure_leaves_invoices_sent_and_retry_sends_only_the_email(world, helcim):
+    first, second = _drafts(world, world.student, _sibling(world))
+
+    with patch('billing.services.email_service.EmailMessage.send',
+               side_effect=RuntimeError('provider down')):
+        response = _send_family(world, first)
+
+    assert response.data == _result(sent=[first, second], email_error=EMAIL_DOWN)
+    for invoice in _fresh(first, second):
+        assert (invoice.status, invoice.email_sent, invoice.email_error) == (
+            'sent', False, EMAIL_DOWN)
+    calls = list(helcim.calls)
+
+    retry = _send_family(world, second)
+
+    assert retry.data == _result(email_sent=True)
+    assert helcim.calls == calls
+    assert len(mail.outbox) == 1
+    for invoice in _fresh(first, second):
+        assert (invoice.email_sent, invoice.email_error) == (True, '')
+
+
+@pytest.mark.parametrize('seconds_per_child, second_is_started', [
+    (SEND_BUDGET_SECONDS, True),
+    (SEND_BUDGET_SECONDS + 1, False),
+])
+def test_family_send_stops_starting_children_after_the_time_budget(
+    world, helcim, seconds_per_child, second_is_started,
+):
+    first, second = _drafts(world, world.student, _sibling(world))
+    clock = [1000.0]
+
+    def slow_helcim(name):
+        clock[0] += seconds_per_child
+
+    helcim.on_call = slow_helcim
+    with patch('billing.services.family_sending.monotonic', side_effect=lambda: clock[0]):
+        response = _send_family(world, first)
+
+    if second_is_started:
+        assert response.data == _result(sent=[first, second], email_sent=True)
+        return
+    assert response.data == _result(sent=[first], failed=[(second, OUT_OF_TIME)])
+    assert mail.outbox == []
+    assert helcim.calls_for(second) == []
+    second.refresh_from_db()
+    assert (second.status, second.send_attempt_id) == ('draft', None)
+    # Pressed again, the send has only the second child left.
+    helcim.on_call = None
+    assert _send_family(world, first).data == _result(sent=[second], email_sent=True)
+    assert len(mail.outbox) == 1
+
+
+# ---------------------------------------------------------------------------
+# Refusals: nothing is attempted and nothing changes
+# ---------------------------------------------------------------------------
+
+def _assert_refused(world, helcim, invoice, status, body, route='management_pre_billing_family_send'):
+    """The route answers `status` with `body`; no Helcim call, no email and no
+    database change comes of it."""
+    before, calls, emails = _state(), list(helcim.calls), len(mail.outbox)
+
+    response = _post(world, route, invoice)
+
+    assert (response.status_code, response.data) == (status, body)
+    assert helcim.calls == calls
+    assert len(mail.outbox) == emails
+    assert _state() == before
+
+
+def test_all_zero_sends_nothing(world, helcim):
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    for student in (world.student, two):
+        _cover_with_credit(world, student, world.rate)
+    world.weekly()   # a sync would add lessons: the refusal comes before it
+
+    _assert_refused(world, helcim, first, 400, NOTHING_TO_SEND)
+
+
+def test_already_sent_family_send_is_400(world, helcim):
+    first, second = _drafts(world, world.student, _sibling(world))
+    _sent_family(world, first)
+
+    _assert_refused(world, helcim, second, 400, ALREADY_SENT)
+
+
+def test_family_send_without_a_primary_contact_is_400(world, helcim):
+    (draft,) = _drafts(world, world.student)
+    BillableContact.objects.filter(student=world.student).delete()
+
+    _assert_refused(world, helcim, draft, 400, NO_CONTACT)
+
+
+def test_family_send_is_400_when_a_child_to_send_has_no_contact(world, helcim):
+    """A child joins a family through the student's own email when it has no
+    contact. It could not be sent, so nothing is."""
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    family_email = _contact(world.student).email
+    BillableContact.objects.filter(student=two).delete()
+    User.objects.filter(pk=two.pk).update(email=family_email)
+
+    _assert_refused(world, helcim, first, 400, NO_CONTACT)
+
+
+def test_family_send_other_school_invoice_is_404(world, helcim, second_school, second_school_settings):
+    (draft,) = _drafts(world, world.student)
+    outsider = User.objects.create_user(
+        email='manager@far.test', password='x', user_type='management',
+        first_name='Far', last_name='Manager', school=second_school, is_approved=True,
+    )
+    world.mgmt.force_authenticate(outsider)
+
+    _assert_refused(world, helcim, draft, 404, NOT_FOUND)
+
+
+@pytest.mark.parametrize('run_status, refused', [
+    ('queued', True), ('running', True), ('done', False), ('cancelled', False),
+])
+def test_family_send_409_while_a_send_run_is_live(world, helcim, run_status, refused):
+    (draft,) = _drafts(world, world.student)
+    InvoiceSendRun.objects.create(
+        school=world.school, period_start=NEXT, created_by=world.manager, status=run_status)
+    # A run of another month does not stand in the way.
+    InvoiceSendRun.objects.create(
+        school=world.school, period_start=THIS, created_by=world.manager, status='running')
+
+    if refused:
+        _assert_refused(world, helcim, draft, 409, SEND_RUN_LIVE)
+    else:
+        assert _send_family(world, draft).data == _result(sent=[draft], email_sent=True)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_second_family_send_while_one_runs_is_409(world, helcim):
+    """The family send takes a guard so two sends of one family cannot run at once."""
+    first, second = _drafts(world, world.student, _sibling(world))
+    (other,) = _drafts(world, world.add_student('zed'))
+    at_helcim, go_on = threading.Event(), threading.Event()
+
+    def wait_at_helcim(name):
+        at_helcim.set()
+        assert go_on.wait(30)
+
+    running = {}
+
+    def run_first_send():
+        try:
+            client = APIClient()
+            client.force_authenticate(world.manager)
+            running['response'] = client.post(
+                _url('management_pre_billing_family_send', first), {}, format='json')
+        finally:
+            connection.close()
+
+    helcim.on_call = wait_at_helcim
+    thread = threading.Thread(target=run_first_send)
+    thread.start()
+    try:
+        assert at_helcim.wait(30)
+        helcim.on_call = None
+        # Named by the sibling's invoice: the same family, so the same guard.
+        _assert_refused(world, helcim, second, 409, BEING_SENT)
+        # Another family of the same month is not held up.
+        assert _send_family(world, other).data == _result(sent=[other], email_sent=True)
+    finally:
+        go_on.set()
+        thread.join(30)
+
+    assert running['response'].data == _result(sent=[first, second], email_sent=True)
+    # The guard went with the first send: the next press gets the usual answer.
+    _assert_refused(world, helcim, second, 400, ALREADY_SENT)
+
+
+def test_family_guard_is_released_after_a_failed_send(world, helcim):
+    first, second, _ = _half_sent(world, helcim)
+    assert _advisory_locks() == 0
+
+    with patch('billing.services.family_sending.send_single_invoice',
+               side_effect=RuntimeError('unexpected')), pytest.raises(RuntimeError):
+        _send_family(world, first)
+    assert _advisory_locks() == 0
+
+    _assert_refused(world, helcim, 0, 404, NOT_FOUND)
+    assert _advisory_locks() == 0
+    helcim.down_for = set()
+    assert _send_family(world, first).data == _result(sent=[second], email_sent=True)
+    assert _advisory_locks() == 0
+
+
+def test_family_guard_is_held_while_the_children_are_sent(world, helcim):
+    (draft,) = _drafts(world, world.student)
+    held = []
+    helcim.on_call = lambda name: held.append(_advisory_locks())
+
+    _sent_family(world, draft)
+
+    assert held == [1]
+
+
+# ---------------------------------------------------------------------------
+# $0.00 (Requirement 5)
+# ---------------------------------------------------------------------------
+
+def test_zero_amount_child_stays_draft_with_no_helcim_call(world, helcim):
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    _cover_with_credit(world, two, world.rate)
+
+    response = _send_family(world, first)
+
+    assert response.data == _result(sent=[first], email_sent=True)
+    assert helcim.calls_for(second) == []
+    second.refresh_from_db()
+    assert (second.status, second.send_attempt_id, second.payment_token) == ('draft', None, '')
+    (message,) = mail.outbox
+    block = _block(message.body, two)
+    assert block[-3:] == [
+        f'  Credit applied: ${world.rate:.2f}', '  Amount due: $0.00',
+        '  No payment needed this month.',
+    ]
+    assert message.body.count('Pay online:') == 1
+    assert f'Family total: ${_fresh(first)[0].amount:.2f}' in _paragraphs(message)
+    # The family is sent: pressing again has nothing left to do.
+    _assert_refused(world, helcim, second, 400, ALREADY_SENT)
+
+
+# ---------------------------------------------------------------------------
+# Recall of one child (MAP-391), then Send to family again
+# ---------------------------------------------------------------------------
+
+def test_note_kept_after_recall(world, helcim):
+    (draft,) = _drafts(world, world.student)
+    _save_note(world, draft, 'Kept through a recall.')
+    _send_one(world, draft)
+
+    assert _post(world, 'management_pre_billing_recall', draft).status_code == 200
+
+    assert _fresh(draft)[0].status == 'draft'
+    assert _family(world, draft)['note'] == 'Kept through a recall.'
+
+
+def test_recalled_child_goes_out_through_family_send_as_one_email_with_both_links(world, helcim):
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    _sent_family(world, first)
+    assert REPLACES_EARLIER not in mail.outbox[0].body
+    kept_link, recalled_link = _link(first), _link(second)
+    assert _post(world, 'management_pre_billing_recall', second).status_code == 200
+    mail.outbox.clear()
+    first_calls = helcim.calls_for(first)
+
+    response = _send_family(world, first)
+
+    assert response.data == _result(sent=[second], email_sent=True)
+    assert helcim.calls_for(first) == first_calls
+    (message,) = mail.outbox
+    assert _block(message.body, world.student)[-1] == f'  Pay online: {kept_link}'
+    assert _block(message.body, two)[-1] == f'  Pay online: {_link(second)}'
+    assert recalled_link not in message.body
+    assert _paragraphs(message)[1].split('\n')[1] == REPLACES_EARLIER
+    assert all(invoice.email_sent for invoice in _fresh(first, second))
+
+
 # ---------------------------------------------------------------------------
 # One student's emails use the same template (Requirement 8)
 # ---------------------------------------------------------------------------
@@ -544,4 +1165,17 @@ def test_preview_response_keys(world):
     assert set(response.data) == {'to', 'subject', 'text', 'html'}
     # The email is plain text: no HTML part is built.
     assert response.data['html'] is None
+
+
+def test_family_send_response_keys(world, helcim):
+    first, second, half = _half_sent(world, helcim)
+    helcim.down_for = set()
+    done = _send_family(world, first).data
+
+    for result in (half, done):
+        assert set(result) == {'sent', 'failed', 'email_sent', 'email_error'}
+    assert [set(failure) for failure in half['failed']] == [{'invoice_id', 'error'}]
+    assert (half['email_sent'], half['email_error']) == (False, '')
+    assert (done['sent'], done['failed'], done['email_sent'], done['email_error']) == (
+        [second.pk], [], True, '')
 

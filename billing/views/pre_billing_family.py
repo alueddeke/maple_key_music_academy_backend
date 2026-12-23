@@ -8,6 +8,10 @@ Another school's invoice id is a 404.
 Endpoints:
   PUT  /api/billing/management/pre-billing/<invoice_id>/family/note/ → management_pre_billing_family_note
   GET  /api/billing/management/pre-billing/<invoice_id>/family/email-preview/ → management_pre_billing_family_email_preview
+  POST /api/billing/management/pre-billing/<invoice_id>/family/send/ → management_pre_billing_family_send
+
+No transaction wraps these requests: every Helcim call and every email call
+is made outside any transaction (STATE.md hard rule, T-19-03-06).
 """
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -73,4 +77,32 @@ def management_pre_billing_family_email_preview(request, invoice_id):
     return Response({
         'to': email.to, 'subject': email.subject, 'text': email.text, 'html': email.html,
     })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@management_required
+def management_pre_billing_family_send(request, invoice_id):
+    """
+    POST /api/billing/management/pre-billing/<invoice_id>/family/send/
+
+    Send to family: a Helcim invoice for each child who needs one, then one
+    email listing every child with its own payment link. Pressing it again is
+    the retry: only what is missing is done. The body is ignored.
+
+    200 → {"sent": [ids of the invoices this call sent], "failed":
+    [{"invoice_id", "error"}], "email_sent", "email_error"}. While `failed` is not empty no
+    email is sent. With `failed` empty and `email_sent` false, the invoices
+    exist and `email_error` says why the email did not go out.
+    400 → nothing to send, already sent, or no primary contact.
+    409 → this family is being sent right now, or a send run is live for the
+    month. Every 4xx means nothing was attempted and nothing changed.
+    """
+    try:
+        result = family_sending.send_family(request.user.school, invoice_id)
+    except PreBillingInvoice.DoesNotExist:
+        return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+    except family_sending.FamilyRefused as refused:
+        return Response({'error': str(refused)}, status=refused.status)
+    return Response(result)
 

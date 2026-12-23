@@ -130,6 +130,7 @@ ROUTE_MANIFEST = {
     'management_pre_billing_family': MANAGEMENT_ONLY,
     'management_pre_billing_family_note': MANAGEMENT_ONLY,
     'management_pre_billing_family_email_preview': MANAGEMENT_ONLY,
+    'management_pre_billing_family_send': MANAGEMENT_ONLY,
     'management_pre_billing_send': MANAGEMENT_ONLY,
     'management_pre_billing_remove_lesson': MANAGEMENT_ONLY,
     'management_pre_billing_resend_email': MANAGEMENT_ONLY,
