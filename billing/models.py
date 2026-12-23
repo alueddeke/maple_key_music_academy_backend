@@ -1049,6 +1049,19 @@ class BatchLessonItem(models.Model):
         help_text="True if teacher added this manually (not from recurring schedule)"
     )
 
+    # MAP-401: the price management set for this one lesson on the family
+    # page. Empty = the standard price, student_rate × duration; 0.00 = no
+    # charge. Teacher pay never reads it. Written only by
+    # services/lesson_rows.py (Add lesson).
+    price_override = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal('0'))],
+        help_text="Price management set for this lesson. Empty = student rate × duration.",
+    )
+
     # Created lesson (after approval)
     created_lesson = models.ForeignKey(
         Lesson,
@@ -1089,6 +1102,10 @@ class BatchLessonItem(models.Model):
         # forfeited: student IS charged (credit consumed by Phase 20 reconciliation)
         if self.status in ('cancelled', 'trial', 'waived', 'teacher_cancelled', 'promo'):
             return Decimal('0.00')
+
+        # MAP-401: a price management set replaces rate × duration.
+        if self.price_override is not None:
+            return self.price_override
 
         return self.student_rate * self.duration
 

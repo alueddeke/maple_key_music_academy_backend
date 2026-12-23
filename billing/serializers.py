@@ -455,7 +455,7 @@ class BatchLessonItemSerializer(serializers.ModelSerializer):
             'scheduled_date', 'start_time', 'duration', 'schedule_duration',
             'original_scheduled_date', 'original_start_time',
             'lesson_type', 'teacher_rate', 'student_rate',
-            'status', 'cancellation_reason', 'billing_excluded',
+            'status', 'cancellation_reason', 'billing_excluded', 'price_override',
             'teacher_notes', 'admin_notes', 'is_one_off',
             'teacher_payment', 'student_charge',
             'created_at'
@@ -463,8 +463,11 @@ class BatchLessonItemSerializer(serializers.ModelSerializer):
         # MAP-263: original_* are written only by the teacher lesson PUT on a
         # move (views/teacher.py batch_lesson_item), never from a request body.
         # MAP-400: billing_excluded is written only by services/lesson_rows.py.
+        # MAP-401: so is price_override (Add lesson on the family page). No
+        # route that saves through this serializer can set or change it.
         read_only_fields = [
-            'billing_excluded', 'schedule_duration', 'original_scheduled_date', 'original_start_time',
+            'billing_excluded', 'price_override',
+            'schedule_duration', 'original_scheduled_date', 'original_start_time',
             'teacher_payment', 'student_charge', 'created_at',
         ]
         # MAP-179: rates are never negative (management paths keep the field list).
@@ -525,6 +528,49 @@ class TeacherBatchLessonItemSerializer(StrictFieldsMixin, serializers.ModelSeria
         if not student.assigned_teachers.filter(pk=teacher.pk).exists():
             raise serializers.ValidationError("Student is not assigned to you.")
         return student
+
+class ManagementLessonLengthSerializer(StrictFieldsMixin, serializers.Serializer):
+    """
+    Change length on the family page (MAP-401): the body is exactly
+    {duration}, in hours. Any positive length with two decimals, as every
+    other length write accepts.
+    """
+    # Same shape as BatchLessonItem.duration.
+    duration = serializers.DecimalField(max_digits=5, decimal_places=2)
+
+    def validate_duration(self, value):
+        if value <= 0:
+            raise serializers.ValidationError("Duration must be greater than 0.")
+        return value
+
+
+class ManagementOneOffLessonSerializer(ManagementLessonLengthSerializer):
+    """
+    Add lesson on the family page (MAP-401). student and teacher are ids: the
+    view looks them up inside the caller's school, so another school's id is a
+    404 and never a field error. No price_override and no no_charge = the
+    standard price, worked out by the server. no_charge = a price of 0.00.
+    Rates, status, is_one_off and the Monthly Invoice are set by the server.
+    """
+    student = serializers.IntegerField(min_value=1)
+    teacher = serializers.IntegerField(min_value=1)
+    scheduled_date = serializers.DateField()
+    start_time = serializers.TimeField()
+    lesson_type = serializers.ChoiceField(choices=Lesson.LESSON_TYPES)
+    # Same shape as BatchLessonItem.price_override.
+    price_override = serializers.DecimalField(
+        max_digits=10, decimal_places=2, min_value=Decimal('0'),
+        required=False, allow_null=True, default=None,
+    )
+    no_charge = serializers.BooleanField(required=False, default=False)
+
+    def validate(self, attrs):
+        if attrs['no_charge'] and attrs['price_override'] is not None:
+            raise serializers.ValidationError(
+                {'error': 'A lesson has a price or is no charge, not both.'}
+            )
+        return attrs
+
 
 class TrialLessonCreateSerializer(StrictFieldsMixin, serializers.Serializer):
     """

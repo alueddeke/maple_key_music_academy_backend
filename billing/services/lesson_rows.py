@@ -4,15 +4,24 @@ The teacher's rows are the one list of lessons (MAP-400).
 A family's draft invoice is a view of that student's BatchLessonItem rows for
 the month, across all teachers. Nothing here keeps a second copy:
 
-  which lessons exist   -> BatchLessonItem (synced from the schedules)
+  which lessons exist   -> BatchLessonItem (synced from the schedules, or
+                           added by hand: is_one_off)
+  what a lesson costs   -> BatchLessonItem.calculate_student_charge: its
+                           price_override, else student_rate × duration
   is a lesson skipped   -> BatchLessonItem.billing_excluded
   what a lesson took    -> its `lesson_charge` ledger rows
   what an invoice got   -> its `pre_billing_payment` / `reversal` ledger rows
 
 Reading functions never write. Writing functions are: ensure_month_rows,
 sync_student_months, refresh_draft, skip_lesson, restore_lesson,
-release_lock_on_edit, follow_schedule_duration, follow_schedule_type,
-land_moved_lessons, store_draft_amounts.
+add_one_off_lesson, change_lesson_length, release_lock_on_edit,
+follow_schedule_duration, follow_schedule_type, land_moved_lessons,
+store_draft_amounts.
+
+Lock order of management's edits to a draft (Skip, Restore, Add lesson,
+Change length): the family invoice, then the teacher's Monthly Invoice, then
+the row. The month's status is read under its lock, so an approved month is
+never written.
 
 Applies to students on Student Billing. Students who are off keep the
 schedule projection (invoice_sending.projected_items).
@@ -37,6 +46,7 @@ from ..models import (
     RecurringLessonsSchedule,
     StudentCreditAccount,
 )
+from .rates import resolve_rates
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -63,6 +73,16 @@ LOCKED_FOR_TEACHER_ERROR = (
     "This lesson was left off the family's invoice by management. "
     'Ask management to change it.'
 )
+# One sentence for every management edit of a draft's lessons (MAP-401,
+# Requirement 9). An approved month was charged to the wallet: a change is a
+# month-end exception now.
+MONTH_APPROVED_ERROR = (
+    "This teacher's month is already approved — use Mark Exceptions on Payroll."
+)
+NOT_ON_INVOICE_ERROR = 'Lesson is not on this invoice'
+SLOT_TAKEN_ERROR = (
+    'This student already has a lesson at that date and time with this teacher.'
+)
 
 
 def _school_today():
@@ -77,7 +97,10 @@ class LessonLocked(Exception):
 
 
 class LessonToggleError(Exception):
-    """Skip or Restore does not apply to this lesson; the text is for management."""
+    """
+    A management edit of a draft's lessons (Skip, Restore, Add lesson, Change
+    length) does not apply; the text is for management.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -503,17 +526,14 @@ def _require_open_month(row):
     # An approved month was charged to the wallet, and a skipped lesson is
     # never refunded: skipping it here would cost the family the lesson.
     if row.batch.status == 'approved':
-        raise LessonToggleError(
-            "The teacher's month is already approved, so this lesson can no longer "
-            'be skipped or restored.'
-        )
+        raise LessonToggleError(MONTH_APPROVED_ERROR)
 
 
 def skip_lesson(invoice, lesson_id, lesson_date):
     """Leave one line off the draft: lock its row. Call inside transaction.atomic()."""
-    row = _row_for_toggle(invoice, lesson_id, lesson_date, 'Lesson is not on this invoice')
+    row = _row_for_toggle(invoice, lesson_id, lesson_date, NOT_ON_INVOICE_ERROR)
     if row.status not in CHARGED_STATUSES:
-        raise LessonToggleError('Lesson is not on this invoice')
+        raise LessonToggleError(NOT_ON_INVOICE_ERROR)
     _require_open_month(row)
     _lock_row(row)
     return row
@@ -527,6 +547,88 @@ def restore_lesson(invoice, lesson_id, lesson_date):
     _require_open_month(row)
     _unlock_row(row)
     return row
+
+
+# ---------------------------------------------------------------------------
+# Management adds a lesson, or changes the length of one (MAP-401)
+# ---------------------------------------------------------------------------
+
+def one_off_rates(school, teacher, lesson_type):
+    """
+    (teacher_rate, student_rate) of a lesson management adds by hand: the
+    school's current rates for this teacher and lesson type, as the teacher's
+    own Add Lesson and the trial route use (owner ruling 2026-12-22). A price
+    locked on one of the student's schedules is not used. This is the one
+    place that decides the standard price of an added lesson.
+    """
+    return resolve_rates(school, teacher, lesson_type)
+
+
+def add_one_off_lesson(
+    student, teacher, school, *, scheduled_date, start_time, duration, lesson_type,
+    price_override=None,
+):
+    """
+    Add one lesson to the teacher's month, outside any schedule. Call inside
+    transaction.atomic(), after lock_student_drafts.
+
+    The teacher's Monthly Invoice for the month of the date is created when
+    there is none, then locked; an approved month refuses. A second lesson of
+    the student at the same date and time with this teacher refuses too, so a
+    repeated request never bills twice. `price_override` None = the standard
+    price. The lesson is paid for whatever the student's history: trials have
+    their own route.
+    """
+    batch, _ = ensure_month_rows(teacher, school, scheduled_date.year, scheduled_date.month)
+    if batch.status == 'approved':
+        raise LessonToggleError(MONTH_APPROVED_ERROR)
+    if BatchLessonItem.objects.filter(
+        batch=batch, student=student, scheduled_date=scheduled_date, start_time=start_time,
+    ).exists():
+        raise LessonToggleError(SLOT_TAKEN_ERROR)
+
+    teacher_rate, student_rate = one_off_rates(school, teacher, lesson_type)
+    status = 'confirmed' if scheduled_date > _school_today() else 'completed'
+    row = BatchLessonItem.objects.create(
+        batch=batch,
+        student=student,
+        scheduled_date=scheduled_date,
+        start_time=start_time,
+        duration=duration,
+        lesson_type=lesson_type,
+        teacher_rate=teacher_rate,
+        student_rate=student_rate,
+        status=status,
+        recurring_schedule=None,
+        is_one_off=True,
+        price_override=price_override,
+    )
+    if row.status != status:
+        # BatchLessonItem.save() made the student's very first row a free trial.
+        row.status = status
+        row.save(update_fields=['status'])
+    return row
+
+
+def change_lesson_length(row, duration):
+    """
+    Change the length of one line of a draft: the row only, never its
+    schedule. Call inside transaction.atomic(), after lock_student_drafts.
+    `row` was read without a lock; the month is locked, then the row, and both
+    are read again. Returns the locked row. A price_override stays as it is.
+    """
+    batch = MonthlyInvoiceBatch.objects.select_for_update().filter(pk=row.batch_id).first()
+    locked = (
+        BatchLessonItem.objects.select_for_update().filter(pk=row.pk, batch=batch).first()
+        if batch is not None else None
+    )
+    if locked is None or locked.status not in CHARGED_STATUSES:
+        raise LessonToggleError(NOT_ON_INVOICE_ERROR)
+    if batch.status == 'approved':
+        raise LessonToggleError(MONTH_APPROVED_ERROR)
+    locked.duration = duration
+    locked.save(update_fields=['duration'])
+    return locked
 
 
 def refuse_if_locked(row):
