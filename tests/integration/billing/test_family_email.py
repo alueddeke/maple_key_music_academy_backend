@@ -36,7 +36,7 @@ from billing.models import (
     PreBillingInvoice,
     StudentCreditAccount,
 )
-from billing.services import ledger
+from billing.services import family_sending, ledger
 from billing.services.email_service import PreBillingEmailService
 from billing.services.family_email import LINK_PLACEHOLDER, REPLACES_EARLIER
 from billing.services.family_sending import SEND_BUDGET_SECONDS
@@ -891,6 +891,155 @@ def test_family_send_stops_starting_children_after_the_time_budget(
 
 
 # ---------------------------------------------------------------------------
+# awaiting_send: what a Send to family would create at Helcim now
+# ---------------------------------------------------------------------------
+
+def _awaiting(world, invoice):
+    return _family(world, invoice)['awaiting_send']
+
+
+def _owes_for_an_earlier_lesson(world, student):
+    """A lesson of an earlier billed month that was never charged."""
+    world.row(THIS, student=student)
+    world.invoice(THIS, 'paid', world.rate, student=student)
+
+
+def test_awaiting_send_lists_the_drafts_to_pay_in_the_pages_order(world):
+    earlier_by_name = _sibling(world, 'aaa')
+    first, second = _drafts(world, world.student, earlier_by_name)
+
+    family = _family(world, first)
+
+    assert [invoice['id'] for invoice in family['invoices']] == [second.pk, first.pk]
+    assert family['awaiting_send'] == [second.pk, first.pk]
+    # The same list whichever child's invoice names the family.
+    assert _awaiting(world, second) == family['awaiting_send']
+
+
+def test_awaiting_send_leaves_out_a_student_billing_off_child_with_a_kept_draft(world, helcim):
+    """One child sent, the sibling switched to Off with a draft kept: nothing
+    is waiting, and Resend email works. The kept draft is never sent."""
+    hand_billed = _sibling(world, 'hand', enabled=False)
+    (first,) = _drafts(world, world.student)
+    kept = world.invoice(NEXT, 'draft', world.rate, student=hand_billed)
+    assert _awaiting(world, kept) == [first.pk]
+    _sent_family(world, first)
+
+    assert _awaiting(world, kept) == []
+    assert _post(world, RESEND, kept).status_code == 200
+    kept.refresh_from_db()
+    assert (kept.status, kept.amount) == ('draft', world.rate)
+
+
+def test_awaiting_send_leaves_out_a_draft_with_an_amount_and_no_lesson(world, helcim):
+    two = _sibling(world)
+    first, second = _drafts(world, world.student, two)
+    _owes_for_an_earlier_lesson(world, two)
+    (lesson,) = world.rows(NEXT, two)
+    assert world.toggle('skip', second, lesson).status_code == 200
+
+    family = _family(world, first)
+
+    bare = next(invoice for invoice in family['invoices'] if invoice['id'] == second.pk)
+    assert (bare['status'], bare['amount'], bare['lessons']) == ('draft', str(world.rate), [])
+    assert family['awaiting_send'] == [first.pk]
+
+
+def test_awaiting_send_keeps_a_child_whose_send_is_unresolved(world, helcim):
+    first, second = _drafts(world, world.student, _sibling(world))
+    helcim.down_for = {second.pk}
+    _send_family(world, first)
+    second.refresh_from_db()
+    assert (second.status, second.send_outcome) == ('sending', 'unknown')
+
+    assert _awaiting(world, first) == [second.pk]
+
+
+def test_awaiting_send_leaves_out_a_child_at_zero(world):
+    covered = _sibling(world, 'zero')
+    first, zero = _drafts(world, world.student, covered)
+    _cover_with_credit(world, covered, world.rate)
+
+    assert _awaiting(world, zero) == [first.pk]
+
+
+def test_awaiting_send_leaves_out_a_paid_child(world):
+    (first,) = _drafts(world, world.student)
+    paid = world.invoice(NEXT, 'paid', world.rate, student=_sibling(world, 'paid'))
+
+    assert _awaiting(world, paid) == [first.pk]
+
+
+def test_awaiting_send_leaves_out_a_child_already_sent(world, helcim):
+    first, second = _drafts(world, world.student, _sibling(world))
+    _send_one(world, first)
+
+    assert _awaiting(world, first) == [second.pk]
+    _send_one(world, second)
+    assert _awaiting(world, first) == []
+
+
+def test_awaiting_send_is_there_for_a_family_without_a_primary_contact(world, helcim):
+    """The page still opens; the send then answers with its own sentence."""
+    (draft,) = _drafts(world, world.student)
+    BillableContact.objects.filter(student=world.student).delete()
+
+    family = _family(world, draft)
+
+    assert family['contact'] == {'name': '', 'email': world.student.email}
+    assert family['awaiting_send'] == [draft.pk]
+    _assert_refused(world, helcim, draft, 400, NO_CONTACT)
+
+
+def test_awaiting_send_is_worked_out_after_the_drafts_are_synced(world):
+    """Opening the page adds the schedule's lessons to the draft. The list is
+    read after that, so it agrees with the records of the same response."""
+    draft = world.invoice(NEXT, 'draft', Decimal('0.00'))
+    world.weekly()
+    assert family_sending.awaiting_send(family_sending.family_of(world.school, draft.pk)) == []
+
+    family = _family(world, draft)
+
+    (record,) = family['invoices']
+    assert record['lessons'] and Decimal(record['amount']) > 0
+    assert family['awaiting_send'] == [draft.pk]
+
+
+def test_awaiting_send_is_exactly_what_send_to_family_then_creates(world, helcim):
+    """Every kind of child in one family. The ids the page is given are the
+    invoices the send then creates at Helcim: no more, no fewer."""
+    students = {tag: _sibling(world, tag) for tag in ('zero', 'paid', 'sent', 'stuck', 'bare')}
+    hand_billed = _sibling(world, 'hand', enabled=False)
+    to_pay, zero, already, stuck, bare = _drafts(
+        world, world.student, *(students[tag] for tag in ('zero', 'sent', 'stuck', 'bare')))
+    _cover_with_credit(world, students['zero'], world.rate)
+    paid = world.invoice(NEXT, 'paid', world.rate, student=students['paid'])
+    kept = world.invoice(NEXT, 'draft', world.rate, student=hand_billed)
+    _send_one(world, already)
+    helcim.down_for = {stuck.pk}
+    _post(world, 'management_pre_billing_send', stuck)
+    helcim.down_for = set()
+    stuck.refresh_from_db()
+    assert (stuck.status, stuck.send_outcome) == ('sending', 'unknown')
+    _owes_for_an_earlier_lesson(world, students['bare'])
+    (lesson,) = world.rows(NEXT, students['bare'])
+    assert world.toggle('skip', bare, lesson).status_code == 200
+    created_before = [call for call in helcim.calls if call[0] == 'create_invoice']
+
+    awaiting = _awaiting(world, paid)
+    response = _send_family(world, paid)
+
+    assert sorted(awaiting) == sorted([to_pay.pk, stuck.pk])
+    assert response.data == {
+        'sent': awaiting, 'failed': [], 'email_sent': True, 'email_error': ''}
+    created = [call for call in helcim.calls if call[0] == 'create_invoice'][len(created_before):]
+    assert [int(number[2:].split('-')[0]) for _, number in created] == awaiting
+    assert _awaiting(world, paid) == []
+    assert [i.status for i in _fresh(to_pay, zero, paid, already, stuck, bare, kept)] == [
+        'sent', 'draft', 'paid', 'sent', 'sent', 'draft', 'draft']
+
+
+# ---------------------------------------------------------------------------
 # Refusals: nothing is attempted and nothing changes
 # ---------------------------------------------------------------------------
 
@@ -1379,10 +1528,10 @@ def test_single_send_email_shows_the_credit_helcim_was_given(world, helcim):
 # The wire (the keys the frontend's strict schemas read)
 # ---------------------------------------------------------------------------
 
-def test_family_get_keys_are_contact_invoices_note(world):
+def test_family_get_keys_are_contact_invoices_note_awaiting_send(world):
     (draft,) = _drafts(world, world.student)
 
-    assert set(_family(world, draft)) == {'contact', 'invoices', 'note'}
+    assert set(_family(world, draft)) == {'contact', 'invoices', 'note', 'awaiting_send'}
 
 
 def test_note_response_keys(world):

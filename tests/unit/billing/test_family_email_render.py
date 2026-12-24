@@ -19,6 +19,7 @@ from billing.services.family_email import (
     REPLACES_EARLIER,
     EmailChild,
     MissingPaymentLink,
+    awaiting_link,
     build,
     lesson_lines,
 )
@@ -189,6 +190,24 @@ def test_child_without_lessons_is_left_out():
     assert 'Ben' not in email.text and 'Cal' not in email.text
     # One child is listed, so the email reads as a one-child email.
     assert email.text == _email(ava).text
+
+
+def test_awaiting_link_is_each_listed_child_to_pay_without_a_link():
+    """What a send still has to create: not a child at $0.00, a paid child, a
+    child with a link, or a child the email leaves out for having no lesson."""
+    waiting = _child('Ava Tester', payment_url=None)
+    also_waiting = _child('Eve Tester', '30.00', payment_url=None)
+    others = (
+        _child('Ben Tester', '0.00', state=NO_PAYMENT, payment_url=None),
+        _child('Cal Tester', state=PAID, payment_url=None),
+        _child('Dan Tester'),
+        _child('Fay Tester', '40.00', days=(), payment_url=None),
+    )
+
+    assert awaiting_link((waiting, *others, also_waiting)) == (waiting, also_waiting)
+    # The same children a send refuses to email without their link.
+    with pytest.raises(MissingPaymentLink, match='Ava Tester, Eve Tester'):
+        _email(waiting, *others, also_waiting)
 
 
 def test_child_with_a_payment_link_is_never_left_out():

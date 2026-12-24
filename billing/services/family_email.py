@@ -98,24 +98,36 @@ def lesson_lines(items):
     )
 
 
-def build(school, contact, period_start, children, note, preview):
+def listed(children):
     """
-    The email to `contact` about `children` (EmailChild, in the page's order).
-
-    A child with no lessons that month is left out, unless the child's
-    invoice is paid or already has a payment link. With preview=False every
-    listed child with an amount owing must carry its payment link:
-    MissingPaymentLink otherwise, so the placeholder a preview shows for an
-    unsent child can never be emailed.
+    The children the email names, in the order given. A child with no lessons
+    that month is left out, unless the child's invoice is paid or already has
+    a payment link.
     """
-    listed = tuple(
+    return tuple(
         child for child in children
         if child.lines or child.state == PAID or child.payment_url
     )
+
+
+def awaiting_link(children):
+    """The listed children with an amount owing and no payment link yet."""
+    return tuple(
+        child for child in listed(children)
+        if child.state == TO_PAY and not child.payment_url
+    )
+
+
+def build(school, contact, period_start, children, note, preview):
+    """
+    The email to `contact` about `children` (EmailChild, in the page's order):
+    those `listed` names. With preview=False every listed child with an amount
+    owing must carry its payment link: MissingPaymentLink otherwise, so the
+    placeholder a preview shows for an unsent child can never be emailed.
+    """
+    children = listed(children)
     if not preview:
-        missing = [
-            child.name for child in listed if child.state == TO_PAY and not child.payment_url
-        ]
+        missing = [child.name for child in awaiting_link(children)]
         if missing:
             raise MissingPaymentLink(f'No payment link for: {", ".join(missing)}')
     period_label = period_start.strftime('%B %Y')
@@ -124,10 +136,10 @@ def build(school, contact, period_start, children, note, preview):
     return FamilyEmail(
         to=contact.email.strip(),
         greeting=greeting,
-        children=listed,
+        children=children,
         note=note,
         subject=f'{school.name} — invoice for {period_label}',
-        text=render_text(school.name, greeting, period_label, listed, note),
+        text=render_text(school.name, greeting, period_label, children, note),
     )
 
 

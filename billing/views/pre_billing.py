@@ -44,6 +44,7 @@ from ..services.email_service import PreBillingEmailService
 from ..services import lesson_rows
 from ..services.family_email import note_for as _note_for
 from ..services.family_sending import (
+    awaiting_send as _awaiting_send,
     family_of as _family_of,
     primary_contacts as _primary_contacts,
 )
@@ -453,11 +454,19 @@ def management_pre_billing_family(request, invoice_id):
     email is never in a URL. Another school's invoice id is a 404.
 
     200 → {"contact": {"name", "email"}, "invoices": [<invoice record>, ...],
-    "note": "<the office's note to this family for the month, '' when none>"},
+    "note": "<the office's note to this family for the month, '' when none>",
+    "awaiting_send": [<invoice id>, ...]},
     invoices ordered by the student's full name, then the invoice id. `contact`
     is the primary contact of the first student in that order who has one, so
     the header is the same whichever sibling's invoice opens the page; with no
     contact at all the name is "" and the email is the student's own.
+
+    `awaiting_send` (MAP-402) lists, in the same order, the invoices a Send to
+    family would create at Helcim now; [] when there is none. The send works
+    through the same list (family_sending.awaiting_send), so the page offers
+    Send to family exactly when the send has something to do. It is worked out
+    after the drafts are synced, from the records this response carries, and
+    with or without a primary contact.
 
     As on the single invoice, opening a draft first adds the schedules'
     missing lessons to the teachers' months (MAP-400).
@@ -488,6 +497,7 @@ def management_pre_billing_family(request, invoice_id):
         'contact': contact,
         'invoices': [_serialize_invoice(invoice, people) for invoice in family.invoices],
         'note': _note_for(family.school, family.period_start, family.key),
+        'awaiting_send': _awaiting_send(family),
     })
 
 

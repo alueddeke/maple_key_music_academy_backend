@@ -185,6 +185,22 @@ def _children(family):
     ]
 
 
+def awaiting_send(family, children=None):
+    """
+    The invoices a Send to family would create at Helcim now, in the page's
+    order: every child the family email lists with an amount owing and no
+    payment link yet. A draft to pay and a send left unresolved are in it.
+    Never in it: a child with Student Billing off, a child at $0.00, a child
+    with no lesson that month, a paid child, a child already sent.
+
+    The family page shows Send to family from this list and the send works
+    through the same list, so the two cannot disagree. Reads only, and needs
+    no contact.
+    """
+    children = _children(family) if children is None else children
+    return [child.invoice_id for child in family_email.awaiting_link(children)]
+
+
 def family_email_now(family, preview, children=None):
     """
     The family's email as the database stands: to the contact the page header
@@ -380,9 +396,10 @@ def send_family(school, invoice_id):
     with family_guard(family):
         # Read again under the guard: an earlier send may have just finished.
         family = family_of(school, invoice_id)
-        email = family_email_now(family, preview=True)
+        children = _children(family)
+        email = family_email_now(family, preview=True, children=children)
         _refuse_nothing_to_do(family, email, created=())
-        needing = {child.invoice_id for child in email.to_pay if not child.payment_url}
+        needing = set(awaiting_send(family, children))
 
         sent, failed = _send_children(family, needing)
 
@@ -391,9 +408,9 @@ def send_family(school, invoice_id):
         email = family_email_now(family, preview=True, children=children)
         failed_ids = {failure['invoice_id'] for failure in failed}
         failed += [
-            _failure(child.invoice_id, NOT_SENDABLE_ERROR)
-            for child in email.to_pay
-            if not child.payment_url and child.invoice_id not in failed_ids
+            _failure(invoice_id, NOT_SENDABLE_ERROR)
+            for invoice_id in awaiting_send(family, children)
+            if invoice_id not in failed_ids
         ]
         if failed:
             return {'sent': sent, 'failed': failed, 'email_sent': False, 'email_error': ''}
@@ -424,8 +441,8 @@ def resend_family_email(school, invoice_id):
         email = family_email_now(family, preview=True, children=children)
         if not any(child.payment_url for child in email.to_pay):
             raise FamilyRefused(NOTHING_SENT_YET_ERROR)
-        for child in email.to_pay:
-            if not child.payment_url:
-                raise FamilyRefused(CHILD_NOT_SENT_ERROR.format(name=child.name))
+        waiting = family_email.awaiting_link(children)
+        if waiting:
+            raise FamilyRefused(CHILD_NOT_SENT_ERROR.format(name=waiting[0].name))
         return _send_email(family, children)
 
