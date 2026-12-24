@@ -32,6 +32,7 @@ from billing.models import (
     PreBillingInvoice,
     StudentCreditAccount,
     CreditTransaction,
+    FamilyInvoiceNote,
     HelcimWebhookEvent,
     InvoiceSendItem,
     InvoiceSendRun,
@@ -39,6 +40,7 @@ from billing.models import (
     SchoolMonthlyExpenses,
     SchoolExpenseItem,
 )
+from billing.management.commands.seed_family_test import family_notes_of
 
 TEST_DOMAIN = '@maplekeytest.com'
 
@@ -103,6 +105,9 @@ class Command(BaseCommand):
         ).count()
         credit_acct_count = StudentCreditAccount.objects.filter(student_id__in=student_ids).count()
         contact_count = BillableContact.objects.filter(student_id__in=student_ids).count()
+        # Found by the contact's email, which --contact-email can set to an
+        # address outside the test domain: read while the contacts exist.
+        family_note_ids = list(family_notes_of(test_students).values_list('id', flat=True))
 
         # Expenses for test periods (only those exclusively from test data)
         # Safe to delete if there are no non-test approved batches for the same period
@@ -137,6 +142,7 @@ class Command(BaseCommand):
         self.stdout.write(f'  {credit_tx_count} credit transactions')
         self.stdout.write(f'  {credit_acct_count} credit accounts')
         self.stdout.write(f'  {contact_count} billable contacts')
+        self.stdout.write(f'  {len(family_note_ids)} family invoice notes')
         self.stdout.write(f'  {schedule_count} recurring schedules')
         self.stdout.write(f'  {send_item_count} send-run items')
         self.stdout.write(f'  {len(expense_periods_to_delete)} monthly expense record(s)')
@@ -198,8 +204,10 @@ class Command(BaseCommand):
                     school=school, period_start=period_start, period_end=period_end,
                 ).delete()
 
-        # 10. Recurring schedules, then billable contacts
+        # 10. Recurring schedules, the notes to the test families, then the
+        #     billable contacts
         schedules.delete()
+        FamilyInvoiceNote.objects.filter(id__in=family_note_ids).delete()
         BillableContact.objects.filter(student_id__in=student_ids).delete()
 
         # 11. Students

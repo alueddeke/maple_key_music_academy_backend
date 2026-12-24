@@ -15,7 +15,7 @@ unchanged:
 """
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from django.db import transaction
@@ -34,17 +34,38 @@ from .helcim_client import (
     payment_page_url,
 )
 from .email_service import PreBillingEmailService
+from . import family_email
+from .family_email import BALANCE_OWING_LABEL
 from . import lesson_rows
 from billing.metrics import invoices_sent_total
 
 logger = logging.getLogger(__name__)
 
 
-BALANCE_OWING_LABEL = 'Balance owing from earlier lessons'
-
-
 class InvoiceSendConflict(Exception):
     """Raised when an invoice is not in a sendable state (double-send guard)."""
+
+
+class InvoiceHasNoLessons(HelcimAPIError):
+    """The invoice lists no lesson. Refused before anything is claimed."""
+
+    def __init__(self):
+        # status_code=400: a validation failure, so the send-run worker never
+        # retries it (a bare HelcimAPIError reads as a transient network error).
+        super().__init__(
+            'This invoice has no lesson dates. Add lessons before sending.',
+            status_code=400,
+        )
+
+
+class InvoiceZeroBalance(HelcimAPIError):
+    """The invoice asks for $0.00. Refused before anything is claimed."""
+
+    def __init__(self):
+        super().__init__(
+            'This invoice has a $0.00 balance. Only invoices with an amount owing can be sent.',
+            status_code=400,
+        )
 
 
 def helcim_invoice_number(invoice_pk, attempt_id):
@@ -162,6 +183,21 @@ class IssuedInvoice:
     amount: Decimal
     balance_owing: Decimal      # part of `amount` owed from earlier lessons
     excluded_lessons: list      # skipped lessons, for the invoice page
+    # The AmountDue `amount` was worked out from, for the send's log line.
+    # None when the figures were read from a snapshot or a projection.
+    parts: object = field(default=None, compare=False, repr=False)
+
+    @property
+    def credit_applied(self):
+        """
+        Wallet credit taken off the lines: the lessons plus what is owed from
+        before, less `amount`; never below zero. The same sum credit_discount
+        hands to Helcim as the invoice's discount.
+        """
+        charged = sum(
+            (Decimal(item['charge']) for item in self.items), self.balance_owing,
+        )
+        return max(Decimal('0.00'), charged - self.amount)
 
     def helcim_line_items(self):
         """One line per lesson, plus what is owed from before: Σ − discount == amount."""
@@ -187,11 +223,6 @@ class IssuedInvoice:
         return lines
 
 
-def issued_lesson_dates(items):
-    """The email's lesson dates, from issued line items."""
-    return [item['scheduled_date'] or 'Unknown' for item in items]
-
-
 def _to_issue(invoice):
     """
     What this send issues. A retry of an unresolved send uses the snapshot its
@@ -214,7 +245,6 @@ def _to_issue(invoice):
         due = lesson_rows.amount_due(
             invoice.student, invoice.school, invoice.period_start, rows,
         )
-        logger.info('Invoice %s: issuing %s from %s', invoice.pk, due.amount, due)
         return IssuedInvoice(
             items=[lesson_rows.row_line(row) for row in rows],
             amount=due.amount,
@@ -222,6 +252,7 @@ def _to_issue(invoice):
             excluded_lessons=[
                 lesson_rows.excluded_lesson(row) for row in lesson_rows.excluded_rows(*month)
             ],
+            parts=due,
         )
 
     # A draft made from Lesson records, a student off Student Billing, or a send
@@ -245,23 +276,78 @@ def _to_issue(invoice):
     )
 
 
+def issued_now(invoice):
+    """
+    What the invoice asks the family for as it stands. Reads only.
+
+    Once sent, that is exactly what was issued, whatever the teacher's rows
+    say now. For a draft it is what a send would issue at this moment. An
+    invoice issued before snapshots were stored (MAP-186) reads its Lesson
+    records, or the schedules' projection, with its stored amount.
+    """
+    if invoice.status != 'draft' and invoice.issued_items is not None:
+        return IssuedInvoice(
+            items=invoice.issued_items,
+            amount=invoice.amount,
+            balance_owing=invoice.issued_balance_owing or Decimal('0.00'),
+            excluded_lessons=invoice.issued_excluded_lessons or [],
+        )
+    return _to_issue(invoice)
+
+
+def email_child(invoice, issued, school):
+    """
+    One child's part of the invoice email. Every figure is `issued`'s
+    (issued_now, or what the send just issued); nothing is worked out here.
+
+    Paid: named as paid. $0.00: listed, no payment needed. Otherwise to pay,
+    with the invoice's payment link once it has one.
+    """
+    if invoice.status == 'paid':
+        state = family_email.PAID
+    elif not issued.amount:
+        state = family_email.NO_PAYMENT
+    else:
+        state = family_email.TO_PAY
+    to_pay = state == family_email.TO_PAY
+    return family_email.EmailChild(
+        name=invoice.student.get_full_name(),
+        lines=family_email.lesson_lines(issued.items),
+        amount=issued.amount,
+        balance_owing=issued.balance_owing,
+        credit_applied=issued.credit_applied,
+        payment_url=(
+            payment_page_url(invoice.payment_token, school)
+            if to_pay and invoice.payment_token else None
+        ),
+        state=state,
+        revised=invoice.revision > 0 and state != family_email.PAID,
+        invoice_id=invoice.pk,
+    )
+
+
+def one_child_email(invoice, contact, school, issued=None):
+    """
+    The email for one student's invoice: the family's email with one child,
+    greeted by the contact, with the office's note to the family for the month.
+    """
+    return family_email.build(
+        school, contact, invoice.period_start,
+        [email_child(invoice, issued or issued_now(invoice), school)],
+        family_email.note_for(school, invoice.period_start, contact.email),
+        preview=False,
+    )
+
+
 def _claim(invoice, issued):
     """
     Refuse an invoice that cannot be sent, then claim it and store what is
     issued. Returns (previous attempt's Helcim number or None, new number).
     """
-    # status_code=400: validation failures, so the send-run worker never
-    # retries them (a bare HelcimAPIError reads as a transient network error).
     if not issued.items:
-        raise HelcimAPIError(
-            'This invoice has no lesson dates. Add lessons before sending.',
-            status_code=400,
-        )
+        raise InvoiceHasNoLessons()
     if not issued.amount:
-        raise HelcimAPIError(
-            'This invoice has a $0.00 balance. Only invoices with an amount owing can be sent.',
-            status_code=400,
-        )
+        raise InvoiceZeroBalance()
 
     # Claim (MAP-185): one conditional UPDATE accepts a draft, or an
     # unresolved send whose attempt id is the one this caller read. Rotating
@@ -308,10 +394,13 @@ def _claim(invoice, issued):
     return previous_number, helcim_invoice_number(invoice.pk, new_attempt_id)
 
 
-def send_single_invoice(invoice, school):
+def send_single_invoice(invoice, school, send_email=True):
     """
     Send a PreBillingInvoice via Helcim and email — a draft, or an unresolved
     earlier attempt (status='sending', send_outcome='unknown').
+
+    With send_email=False only the Helcim invoice is made and email_sent stays
+    False: the family send emails every child of the family at once (MAP-402).
 
     All HelcimClient HTTP calls are OUTSIDE any transaction.atomic() block
     per the hard architectural constraint (STATE.md / T-19-03-06).
@@ -335,6 +424,8 @@ def send_single_invoice(invoice, school):
     Raises:
         InvoiceSendConflict: another caller holds the claim
         BillableContact.DoesNotExist: if no primary contact found
+        InvoiceHasNoLessons, InvoiceZeroBalance: nothing to issue; the invoice
+            is left as it was (both are HelcimAPIError with status_code 400)
         HelcimAPIError: if Helcim create_customer / lookup / create_invoice fails
     """
     # Re-assert school isolation (belt-and-suspenders; caller already enforces this)
@@ -358,6 +449,10 @@ def send_single_invoice(invoice, school):
         PreBillingInvoice.objects.select_for_update().get(pk=invoice.pk)
         issued = _to_issue(invoice)
         previous_number, number = _claim(invoice, issued)
+    if issued.parts is not None:
+        # Only here, where the claim is taken: issued_now runs the same sums
+        # for a preview and for the family page, and issues nothing.
+        logger.info('Invoice %s: issuing %s from %s', invoice.pk, issued.amount, issued.parts)
 
     try:
         # Lazy customer creation — OUTSIDE transaction (Helcim HTTP call must not be wrapped)
@@ -408,9 +503,6 @@ def send_single_invoice(invoice, school):
         invoices_sent_total.labels(result='failed').inc()
         raise
 
-    # Build payment URL from subdomain + token (per-school subdomain wins)
-    payment_url = payment_page_url(helcim_response['token'], school)
-
     # Minimal atomic block ONLY for the DB write
     with transaction.atomic():
         invoice.helcim_invoice_id = str(helcim_response['invoiceId'])
@@ -423,20 +515,14 @@ def send_single_invoice(invoice, school):
         invoice.send_outcome = 'sent'
         invoice.save()
     invoices_sent_total.labels(result='sent').inc()
+    if not send_email:
+        return
 
     # Email OUTSIDE atomic + after DB commit. Failure is recorded on the
     # invoice (email_sent/email_error) so management can resend or copy the
     # payment link from the UI — a failed email is recoverable, not silent.
-    period_label = invoice.period_start.strftime('%B %Y')
     email_result, email_message = PreBillingEmailService.send_payment_request(
-        contact.email,
-        contact.student.get_full_name(),
-        school,
-        period_label,
-        issued.amount,
-        issued_lesson_dates(issued.items),
-        payment_url,
-        balance_owing=issued.balance_owing,
+        one_child_email(invoice, contact, school, issued), school,
     )
     invoice.email_sent = email_result
     invoice.email_error = '' if email_result else email_message

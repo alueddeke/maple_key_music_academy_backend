@@ -114,41 +114,27 @@ class PreBillingEmailService:
     """
     Email service for parent payment-request emails.
 
-    Sends a plain-text payment invitation to a BillableContact when a
-    PreBillingInvoice is sent (Plan 03 / BILL-07).
+    Sends the plain-text invoice email to a BillableContact: one child's
+    invoice, or every child of a family in one email (MAP-402). The wording
+    is built in services/family_email.py; this class only sends it.
 
     Does NOT modify InvoiceEmailService — that class handles teacher/management
     invoice PDFs and is unrelated to the pre-billing flow.
     """
 
     @staticmethod
-    def send_payment_request(
-        contact_email: str,
-        contact_name: str,
-        school,
-        period_label: str,
-        amount,
-        lesson_dates: list,
-        payment_url: str,
-        balance_owing=None,
-    ) -> tuple:
+    def send_payment_request(email, school) -> tuple:
         """
-        Send a payment-request email to a billing contact.
+        Send one invoice email to a billing contact.
 
         Sent from "<school name>" <settings.INVOICE_EMAIL_ADDRESS> (MAP-222).
         Reply-To is the school's SchoolSettings.invoice_reply_to_email when
         set; otherwise no Reply-To, so replies reach the sending address.
 
         Args:
-            contact_email: recipient email address (from BillableContact.email)
-            contact_name: recipient full name (e.g. "Jane Smith")
-            school: the School the invoice belongs to (name + reply-to setting)
-            period_label: human-readable billing period (e.g. "June 2026")
-            amount: Decimal invoice amount
-            lesson_dates: list of date objects or strings for the lesson schedule
-            payment_url: full Helcim hosted-payment URL for the parent to pay
-            balance_owing: Decimal part of `amount` owed from earlier lessons;
-                shown on its own line when above zero (MAP-400)
+            email: the FamilyEmail to send (services/family_email.build): who
+                to, the subject and the text. Text only; no HTML part.
+            school: the School the invoices belong to (name + reply-to setting)
 
         Returns:
             tuple[bool, str] — (True, 'Email sent successfully') on success,
@@ -164,30 +150,16 @@ class PreBillingEmailService:
                 .values_list('invoice_reply_to_email', flat=True)
                 .first()
             )
-            subject = f"{school_name} — invoice for {period_label}"
-            owing_line = (
-                f"Balance owing from earlier lessons: ${balance_owing:.2f}\n"
-                if balance_owing else ''
-            )
-            body = (
-                f"Dear {contact_name},\n\n"
-                f"Please find your invoice for {period_label} below.\n\n"
-                f"Amount Due: ${amount:.2f}\n{owing_line}\n"
-                f"Lesson Dates:\n"
-                + "\n".join(f"  - {d}" for d in lesson_dates)
-                + f"\n\nPay online: {payment_url}\n\n"
-                f"Thank you,\n{school_name}"
-            )
-            email = EmailMessage(
-                subject=subject,
-                body=body,
+            message = EmailMessage(
+                subject=email.subject,
+                body=email.text,
                 from_email=formataddr((school_name, settings.INVOICE_EMAIL_ADDRESS)),
-                to=[contact_email],
+                to=[email.to],
                 reply_to=[reply_to_address] if reply_to_address else None,
             )
-            email.send()
-            logger.info('Pre-billing email sent to %s for %s', contact_email, period_label)
+            message.send()
+            logger.info('Pre-billing email sent to %s: %s', email.to, email.subject)
             return True, 'Email sent successfully'
         except Exception as e:
-            logger.error('Failed to send pre-billing email to %s: %s', contact_email, str(e))
+            logger.error('Failed to send pre-billing email to %s: %s', email.to, str(e))
             return False, f'Failed to send email: {str(e)}'

@@ -34,7 +34,13 @@ from billing.models import (
     RecurringLessonsSchedule,
 )
 from billing.services.helcim_client import HelcimAPIError
-from billing.services.invoice_sending import InvoiceSendConflict, send_single_invoice
+from billing.services.invoice_sending import (
+    InvoiceHasNoLessons,
+    InvoiceSendConflict,
+    InvoiceZeroBalance,
+    issued_now,
+    send_single_invoice,
+)
 
 HELCIM_RESPONSE = {'invoiceId': 111, 'invoiceNumber': 'INV900', 'token': 'tok-abc'}
 
@@ -315,7 +321,8 @@ def test_email_failure_recorded_and_recoverable_via_resend(
     assert invoice.email_sent is True
     assert invoice.email_error == ''
     # Resend reuses the stored payment token — same hosted-payment URL
-    assert 'tok-abc' in mock_send.call_args[0][6]
+    (emailed,) = mock_send.call_args.args[0].children
+    assert 'tok-abc' in emailed.payment_url
 
 
 @pytest.mark.django_db
@@ -579,3 +586,114 @@ def test_serializer_exposes_payment_url_and_email_state(management_client, schoo
     assert response.data['payment_url'].endswith('/order/?token=tok-abc')
     assert 'email_sent' in response.data
     assert 'email_error' in response.data
+
+
+# ---------------------------------------------------------------------------
+# MAP-402: what the family send needs from the single send
+# ---------------------------------------------------------------------------
+
+def _draft_facts(invoice):
+    invoice.refresh_from_db()
+    return (
+        invoice.status, invoice.send_outcome, invoice.send_attempt_id,
+        invoice.issued_items, invoice.amount, invoice.history.count(),
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('refusal, amount, lesson_prices, sentence', [
+    (
+        InvoiceHasNoLessons, '100.00', (),
+        'This invoice has no lesson dates. Add lessons before sending.',
+    ),
+    (
+        InvoiceZeroBalance, '0.00', ('60.00',),
+        'This invoice has a $0.00 balance. Only invoices with an amount owing can be sent.',
+    ),
+])
+def test_zero_balance_and_no_lessons_refusals_keep_their_sentences_and_status(
+    management_client, school, teacher_user, refusal, amount, lesson_prices, sentence,
+):
+    """Each refusal has a type of its own; the sentence, the 400 and the worker's
+    "do not retry" reading (a HelcimAPIError with status 400) are as before."""
+    student = _student_with_contact(school, 'typed')
+    invoice = _sendable_invoice(school, teacher_user, student, amount, lesson_prices)
+    before = _draft_facts(invoice)
+
+    with mock.patch('billing.services.invoice_sending.HelcimClient') as MockClient, \
+         mock.patch(
+             'billing.services.invoice_sending.PreBillingEmailService.send_payment_request',
+         ) as mock_email:
+        with pytest.raises(refusal) as raised:
+            send_single_invoice(invoice, school)
+        response = management_client.post(
+            reverse('management_pre_billing_send', kwargs={'invoice_id': invoice.id})
+        )
+
+    assert isinstance(raised.value, HelcimAPIError)
+    assert (str(raised.value), raised.value.status_code) == (sentence, 400)
+    assert (response.status_code, response.data) == (400, {'error': sentence})
+    # Refused before the claim: nothing at Helcim, no email, the draft untouched.
+    assert MockClient.return_value.mock_calls == []
+    mock_email.assert_not_called()
+    assert _draft_facts(invoice) == before
+
+
+@pytest.mark.django_db
+def test_send_without_email_creates_the_helcim_invoice_and_sends_no_email(school, teacher_user):
+    student = _student_with_contact(school, 'noemail')
+    invoice = _sendable_invoice(school, teacher_user, student, '120.00')
+
+    with mock.patch('billing.services.invoice_sending.HelcimClient') as MockClient, \
+         mock.patch(
+             'billing.services.invoice_sending.PreBillingEmailService.send_payment_request',
+         ) as mock_email:
+        MockClient.return_value.create_invoice.return_value = HELCIM_RESPONSE
+        send_single_invoice(invoice, school, send_email=False)
+
+    mock_email.assert_not_called()
+    invoice.refresh_from_db()
+    assert (invoice.status, invoice.send_outcome) == ('sent', 'sent')
+    assert invoice.payment_token == HELCIM_RESPONSE['token']
+    assert (invoice.email_sent, invoice.email_error) == (False, '')
+
+
+@pytest.mark.django_db
+def test_issued_now_of_a_draft_is_what_the_send_then_issues(school, teacher_user):
+    """gross 120, amount 75: the lines, the amount and the credit a send hands to Helcim."""
+    student = _student_with_contact(school, 'issuednow')
+    invoice = _sendable_invoice(school, teacher_user, student, '75.00')
+
+    as_draft = issued_now(invoice)
+    with mock.patch('billing.services.invoice_sending.HelcimClient') as MockClient:
+        MockClient.return_value.create_invoice.return_value = HELCIM_RESPONSE
+        send_single_invoice(invoice, school, send_email=False)
+    _, sent = MockClient.return_value.create_invoice.call_args
+
+    invoice.refresh_from_db()
+    assert as_draft.helcim_line_items() == sent['line_items']
+    assert as_draft.items == invoice.issued_items
+    assert as_draft.amount == invoice.amount
+    assert as_draft.credit_applied == Decimal(str(sent['discount']['amount']))
+    assert as_draft.credit_applied > 0
+
+
+@pytest.mark.django_db
+def test_issued_now_of_a_sent_invoice_ignores_later_changes(school, teacher_user):
+    student = _student_with_contact(school, 'frozen')
+    invoice = _sendable_invoice(school, teacher_user, student, '120.00')
+    with mock.patch('billing.services.invoice_sending.HelcimClient') as MockClient:
+        MockClient.return_value.create_invoice.return_value = HELCIM_RESPONSE
+        send_single_invoice(invoice, school, send_email=False)
+    invoice.refresh_from_db()
+    issued = issued_now(invoice)
+
+    invoice.lessons.clear()
+    StudentCreditAccount.objects.update_or_create(
+        student=student, school=school, defaults={'balance': Decimal('500.00')},
+    )
+
+    again = issued_now(PreBillingInvoice.objects.get(pk=invoice.pk))
+    assert again == issued
+    assert len(again.items) == 2
+    assert (again.amount, again.credit_applied) == (invoice.amount, Decimal('0.00'))

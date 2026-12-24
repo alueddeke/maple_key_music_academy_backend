@@ -9,7 +9,6 @@ Endpoints:
   GET  /api/billing/management/pre-billing/<invoice_id>/      → management_pre_billing_detail
   GET  /api/billing/management/pre-billing/<invoice_id>/family/ → management_pre_billing_family
   POST /api/billing/management/pre-billing/<invoice_id>/send/ → management_pre_billing_send
-  POST /api/billing/management/pre-billing/send-all/          → management_pre_billing_send_all
   POST /api/billing/management/pre-billing/<invoice_id>/recall/ → management_pre_billing_recall
 
 Architectural constraint (STATE.md hard rule, T-19-03-06):
@@ -43,12 +42,18 @@ from ..models import (
 from ..services.helcim_client import HelcimClient, HelcimAPIError, payment_page_url
 from ..services.email_service import PreBillingEmailService
 from ..services import lesson_rows
+from ..services.family_email import note_for as _note_for
+from ..services.family_sending import (
+    awaiting_send as _awaiting_send,
+    family_of as _family_of,
+    primary_contacts as _primary_contacts,
+)
 from ..services.invoice_sending import (
     InvoiceSendConflict,
     credit_discount as _credit_discount,
     helcim_invoice_number as _helcim_invoice_number,
-    issued_lesson_dates as _issued_lesson_dates,
     issued_line_items as _issued_line_items,
+    one_child_email as _one_child_email,
     projected_items as _projected_items,
     send_single_invoice as _send_single_invoice,
 )
@@ -202,17 +207,6 @@ def _lesson_view(invoice):
     if invoice.student.student_billing_enabled and not lessons:
         return _draft_from_rows(invoice)
     return _draft_not_from_rows(invoice, lessons)
-
-
-def _primary_contacts(student_ids):
-    """{student_id: primary BillableContact}, in one query."""
-    contacts = {}
-    for contact in BillableContact.objects.filter(
-        student_id__in=student_ids, is_primary=True,
-    ).only('student_id', 'email', 'first_name', 'last_name'):
-        # The model's ordering puts the newest first: the one .first() gives.
-        contacts.setdefault(contact.student_id, contact)
-    return contacts
 
 
 def _student_teachers(student_ids):
@@ -448,13 +442,6 @@ def management_pre_billing_detail(request, invoice_id):
     return Response(_serialize_invoice(invoice))
 
 
-def _family_email(invoice, contacts):
-    """What makes two invoices one family: the contact email, as the record's
-    `student.contact_email` gives it, without outer spaces and in lower case."""
-    contact = contacts.get(invoice.student_id)
-    return (contact.email if contact else invoice.student.email).strip().lower()
-
-
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 @management_required
@@ -466,51 +453,51 @@ def management_pre_billing_family(request, invoice_id):
     invoice of the same school and month with the same contact email. The
     email is never in a URL. Another school's invoice id is a 404.
 
-    200 → {"contact": {"name", "email"}, "invoices": [<invoice record>, ...]},
-    ordered by the student's full name, then the invoice id. `contact` is the
-    primary contact of the first student in that order who has one, so the
-    header is the same whichever sibling's invoice opens the page; with no
+    200 → {"contact": {"name", "email"}, "invoices": [<invoice record>, ...],
+    "note": "<the office's note to this family for the month, '' when none>",
+    "awaiting_send": [<invoice id>, ...]},
+    invoices ordered by the student's full name, then the invoice id. `contact`
+    is the primary contact of the first student in that order who has one, so
+    the header is the same whichever sibling's invoice opens the page; with no
     contact at all the name is "" and the email is the student's own.
+
+    `awaiting_send` (MAP-402) lists, in the same order, the invoices a Send to
+    family would create at Helcim now; [] when there is none. The send works
+    through the same list (family_sending.awaiting_send), so the page offers
+    Send to family exactly when the send has something to do. It is worked out
+    after the drafts are synced, from the records this response carries, and
+    with or without a primary contact.
 
     As on the single invoice, opening a draft first adds the schedules'
     missing lessons to the teachers' months (MAP-400).
     """
-    invoices = PreBillingInvoice.objects.filter(
-        school=request.user.school,
-    ).select_related('student', 'school')
     try:
-        opened = invoices.get(id=invoice_id)
+        family = _family_of(request.user.school, invoice_id)
     except PreBillingInvoice.DoesNotExist:
         return Response({'error': 'Invoice not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    month = list(invoices.filter(period_start=opened.period_start))
-    contacts = _primary_contacts({invoice.student_id for invoice in month})
-    email = _family_email(opened, contacts)
-    family = sorted(
-        (invoice for invoice in month if _family_email(invoice, contacts) == email),
-        key=lambda invoice: (invoice.student.get_full_name().casefold(), invoice.pk),
-    )
-
     synced = set()
-    for invoice in family:
+    for invoice in family.invoices:
         if invoice.status == 'draft' and lesson_rows.reads_rows(invoice):
             lesson_rows.sync_student_months(
                 invoice.student, invoice.school, invoice.period_start, synced,
             )
             invoice.refresh_from_db()
 
-    people = (contacts, _student_teachers({invoice.student_id for invoice in family}))
-    first = next(
-        (contacts[invoice.student_id] for invoice in family if invoice.student_id in contacts),
-        None,
+    people = (
+        family.contacts,
+        _student_teachers({invoice.student_id for invoice in family.invoices}),
     )
+    first = family.contact
     contact = (
         {'name': first.get_full_name(), 'email': first.email.strip()} if first is not None
-        else {'name': '', 'email': family[0].student.email.strip()}
+        else {'name': '', 'email': family.invoices[0].student.email.strip()}
     )
     return Response({
         'contact': contact,
-        'invoices': [_serialize_invoice(invoice, people) for invoice in family],
+        'invoices': [_serialize_invoice(invoice, people) for invoice in family.invoices],
+        'note': _note_for(family.school, family.period_start, family.key),
+        'awaiting_send': _awaiting_send(family),
     })
 
 
@@ -768,9 +755,6 @@ def management_pre_billing_remove_lesson(request, invoice_id):
             )
         logger.warning('replacement %s adopted after create error for invoice %s: %s', replacement_number, invoice.id, e)
 
-    # Step 8: Build payment URL from subdomain + new token (per-school subdomain wins)
-    payment_url = payment_page_url(helcim_response['token'], school)
-
     # Step 9: Minimal transaction.atomic for ALL DB writes (T-19-04-06). From
     # here the DB points at the invoice the parent should pay.
     with transaction.atomic():
@@ -814,22 +798,10 @@ def management_pre_billing_remove_lesson(request, invoice_id):
         )
     invoice.save(update_fields=['cancel_outcome', 'updated_at'])
 
-    # Step 11: OUTSIDE atomic — send replacement email (D-17)
-    lesson_dates = [
-        l.scheduled_date.date().strftime('%Y-%m-%d')
-        if l.scheduled_date is not None
-        else 'Unknown'
-        for l in remaining
-    ]
-    period_label = invoice.period_start.strftime('%B %Y')
+    # Step 11: OUTSIDE atomic — send replacement email (D-17): the remaining
+    # lessons and the new payment link, as just stored on the invoice.
     email_result, email_message = PreBillingEmailService.send_payment_request(
-        contact.email,
-        contact.student.get_full_name(),
-        school,
-        period_label,
-        invoice.amount,
-        lesson_dates,
-        payment_url,
+        _one_child_email(invoice, contact, school), school,
     )
     invoice.email_sent = email_result
     invoice.email_error = '' if email_result else email_message
@@ -891,32 +863,12 @@ def management_pre_billing_resend_email(request, invoice_id):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    payment_url = payment_page_url(invoice.payment_token, invoice.school)
-    resend_lessons = list(invoice.lessons.all().order_by('scheduled_date'))
-    if invoice.issued_items is not None:
-        # The same lessons the first email named, whatever the rows say now.
-        lesson_dates = _issued_lesson_dates(invoice.issued_items)
-    elif resend_lessons:
-        lesson_dates = [
-            l.scheduled_date.date().strftime('%Y-%m-%d')
-            if l.scheduled_date is not None
-            else 'Unknown'
-            for l in resend_lessons
-        ]
-    else:
-        # Issued before snapshots existed (MAP-186)
-        lesson_dates = [
-            item['date'].strftime('%Y-%m-%d') for item in _projected_items(invoice)
-        ]
+    # The same lessons and amount the first email named, whatever the rows
+    # say now (issued_now), with this child's current link and the family's
+    # current note. One child only: the family's email is resent from the
+    # family page.
     email_result, email_message = PreBillingEmailService.send_payment_request(
-        contact.email,
-        contact.student.get_full_name(),
-        invoice.school,
-        invoice.period_start.strftime('%B %Y'),
-        invoice.amount,
-        lesson_dates,
-        payment_url,
-        balance_owing=invoice.issued_balance_owing,
+        _one_child_email(invoice, contact, invoice.school), invoice.school,
     )
     invoice.email_sent = email_result
     invoice.email_error = '' if email_result else email_message

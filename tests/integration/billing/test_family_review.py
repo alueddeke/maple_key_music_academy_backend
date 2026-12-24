@@ -173,7 +173,7 @@ def test_family_view_groups_siblings_by_primary_contact_email(world):
     response = _family(world, invoice['two'].pk)
 
     assert response.status_code == 200, response.data
-    assert set(response.data) == {'contact', 'invoices'}
+    assert set(response.data) == {'contact', 'invoices', 'note', 'awaiting_send'}
     # The first child, in the order of the response, who has a contact.
     assert response.data['contact'] == {'name': 'P one', 'email': 'parent.one@rows.test'}
     assert [record['id'] for record in response.data['invoices']] == [i.pk for i in family]
@@ -957,7 +957,8 @@ def test_send_issues_the_override_price(world):
     assert draft.amount == world.rate + price
     assert str(draft.amount) == expected['amount']
     assert _helcim_total(helcim) == draft.amount
-    assert email.args[4] == draft.amount
+    (emailed,) = email.args[0].children
+    assert emailed.amount == draft.amount
     prices = {line['sku']: Decimal(str(line['price'])) for line in helcim['line_items']}
     assert prices[f'LESSON-{priced.pk}'] == price
     assert prices[f'LESSON-{free.pk}'] == 0  # the $0.00 line is sent (ruling O12)

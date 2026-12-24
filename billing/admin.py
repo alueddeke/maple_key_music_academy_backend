@@ -15,6 +15,7 @@ from .models import (
     StudentInvoice,
     StudentCreditAccount,
     CreditTransaction,
+    FamilyInvoiceNote,
     HelcimWebhookEvent,
     InvoiceSendItem,
     InvoiceSendRun,
@@ -191,6 +192,23 @@ class CreditTransactionAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         return False  # immutable ledger — entries come from billing flows only
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(FamilyInvoiceNote)
+class FamilyInvoiceNoteAdmin(admin.ModelAdmin):
+    """Read only: the office writes the note on the family page (MAP-402)."""
+    list_display = ('school', 'period_start', 'contact_email', 'updated_at')
+    list_filter = ('school',)
+    search_fields = ('contact_email',)
+
+    def has_add_permission(self, request):
+        return False
 
     def has_change_permission(self, request, obj=None):
         return False

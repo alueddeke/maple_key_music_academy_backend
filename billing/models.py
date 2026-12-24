@@ -1990,6 +1990,57 @@ class PreBillingInvoice(models.Model):
         return f"{self.student.get_full_name()} — {self.period_start:%B %Y} ({self.get_status_display()})"
 
 
+class FamilyInvoiceNote(models.Model):
+    """
+    The office's note to one family for one month (MAP-402). It goes into the
+    invoice email under the greeting.
+
+    One record per school, month and family. A family has no record of its
+    own: it is the contact email its invoices share, without outer spaces and
+    in lower case (services/family_sending.family_of). The note therefore has
+    no student and no invoice: an invoice made later for a sibling joins the
+    family and shows the same note, and a Recall leaves it alone. If the
+    contact's email is changed during the month, the note stays under the old
+    email.
+    """
+
+    school = models.ForeignKey(
+        'School',
+        on_delete=models.PROTECT,
+        related_name='family_invoice_notes',
+    )
+    period_start = models.DateField()
+    contact_email = models.CharField(
+        max_length=254,
+        help_text="The family: its contact email, without outer spaces and in lower case.",
+    )
+    note = models.TextField(blank=True, default='')
+    updated_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    history = HistoricalRecords()
+
+    class Meta:
+        verbose_name = 'Family Invoice Note'
+        verbose_name_plural = 'Family Invoice Notes'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['school', 'period_start', 'contact_email'],
+                name='unique_family_note_per_contact_period',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.contact_email} — {self.period_start:%B %Y}"
+
+
 class SchoolMonthlyExpenses(models.Model):
     """Monthly operating expenses for a school, used in billing dashboard summary cards (Phase 21 D-10)."""
 
