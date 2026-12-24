@@ -59,6 +59,10 @@ CHILD_NOT_SENT_ERROR = "{name}'s invoice is not sent yet. Use Send to family."
 # web server ends a request at 120 seconds.
 SEND_BUDGET_SECONDS = 80
 
+# An invoice the family has been sent: the statuses whose email the family
+# page reports ("not delivered" when email_sent is false).
+EMAILED_STATUSES = ('sent', 'adjusted')
+
 # A send run that is still working through the month's invoices: the statuses
 # of InvoiceSendRun's one_live_send_run_per_period constraint.
 LIVE_RUN_STATUSES = ('queued', 'running')
@@ -331,14 +335,15 @@ def _send_children(family, needing):
 
 def _record_email(family, email, ok, error):
     """
-    One fact per invoice: "this invoice's payment link reached the contact".
-    Written on every invoice whose link the email carried, one row at a time
-    through the model, so each gets its history row and no two invoice rows
-    are locked together.
+    One fact per invoice: "the email about this invoice reached the contact".
+    Written on every sent or adjusted invoice the email listed, one row at a
+    time through the model, so each gets its history row and no two invoice
+    rows are locked together. A paid sibling and a $0.00 draft are listed too,
+    but nothing was sent for them: their rows are not written.
     """
-    carried = {child.invoice_id for child in email.to_pay}
+    listed = {child.invoice_id for child in email.children}
     for invoice in family.invoices:
-        if invoice.pk in carried:
+        if invoice.pk in listed and invoice.status in EMAILED_STATUSES:
             invoice.email_sent = ok
             invoice.email_error = error
             invoice.save(update_fields=['email_sent', 'email_error', 'updated_at'])
@@ -401,7 +406,7 @@ def resend_family_email(school, invoice_id):
     """
     Resend email: the family's one email again, with the payment links and
     the note as they are now. No Helcim call. Returns (ok, error) and writes
-    the result on each invoice whose link the email carried.
+    the result on each sent or adjusted invoice the email listed.
 
     Refused unless a child's invoice is sent, and refused, naming the child,
     while a child with an amount owing is not sent yet: an email never lists a

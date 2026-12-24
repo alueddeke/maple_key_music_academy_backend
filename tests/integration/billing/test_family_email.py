@@ -568,8 +568,8 @@ def test_family_email_amounts_are_what_each_child_was_issued(world, helcim):
 
 
 def test_family_send_marks_email_sent_on_every_listed_invoice(world, helcim):
-    """Written on each invoice whose link the email carried, through the model:
-    a paid sibling and a $0.00 sibling carry no link and are not written."""
+    """Written on each sent invoice the email listed, through the model: a
+    paid sibling and a $0.00 draft are listed too, and are not written."""
     two, paid_child, covered = _sibling(world), _sibling(world, 'paid'), _sibling(world, 'zero')
     first, second, zero = _drafts(world, world.student, two, covered)
     _cover_with_credit(world, covered, world.rate)
@@ -585,6 +585,73 @@ def test_family_send_marks_email_sent_on_every_listed_invoice(world, helcim):
         assert (latest.email_sent, latest.email_error, latest.status) == (True, '', 'sent')
     assert [(i.updated_at, i.history.count()) for i in _fresh(paid, zero)] == untouched
     assert (zero.status, zero.email_sent) == ('draft', False)
+
+
+def _as_remove_lesson_leaves_it(invoice, **changes):
+    """Adjusted, on its replacement Helcim invoice, the replacement's email not
+    delivered: what the family page then reports as "not delivered"."""
+    PreBillingInvoice.objects.filter(pk=invoice.pk).update(
+        status='adjusted', revision=1, email_sent=False, email_error='stale', **changes)
+
+
+def _family_with_adjusted_invoices(world, last_is_sent):
+    """Three children: one adjusted with an amount owing, one adjusted down to
+    $0.00 (credit covers what is left), and one sent or still a draft."""
+    owing, zero, last = _drafts(
+        world, world.student, _sibling(world, 'zero'), _sibling(world, 'last'))
+    _send_one(world, owing)
+    _send_one(world, zero)
+    if last_is_sent:
+        _send_one(world, last)
+    _as_remove_lesson_leaves_it(owing)
+    _as_remove_lesson_leaves_it(zero, amount=Decimal('0.00'))
+    PreBillingInvoice.objects.filter(pk=last.pk).update(email_sent=False, email_error='stale')
+    mail.outbox.clear()
+    return owing, zero, last
+
+
+@pytest.mark.parametrize('route, last_is_sent', [
+    ('management_pre_billing_family_send', False),
+    (RESEND, True),
+])
+def test_family_email_delivered_is_written_on_every_sent_and_adjusted_invoice(
+    world, helcim, route, last_is_sent,
+):
+    """The family page reads "not delivered" from email_sent of each sent or
+    adjusted invoice: the one email clears it on every one of them it lists."""
+    owing, zero, last = _family_with_adjusted_invoices(world, last_is_sent)
+
+    response = _post(world, route, last)
+
+    assert response.status_code == 200, response.data
+    assert (response.data['email_sent'], response.data['email_error']) == (True, '')
+    (message,) = mail.outbox
+    assert _block(message.body, owing.student)[-1] == f'  Pay online: {_link(owing)}'
+    assert _block(message.body, zero.student)[-2:] == [
+        '  Amount due: $0.00', '  No payment needed this month.']
+    assert [(i.status, i.email_sent, i.email_error) for i in _fresh(owing, zero, last)] == [
+        ('adjusted', True, ''), ('adjusted', True, ''), ('sent', True, '')]
+
+
+@pytest.mark.parametrize('route, last_is_sent, status', [
+    ('management_pre_billing_family_send', False, 200),
+    (RESEND, True, 502),
+])
+def test_family_email_not_delivered_is_written_on_every_sent_and_adjusted_invoice(
+    world, helcim, route, last_is_sent, status,
+):
+    owing, zero, last = _family_with_adjusted_invoices(world, last_is_sent)
+    PreBillingInvoice.objects.filter(pk__in=[owing.pk, zero.pk, last.pk]).update(
+        email_sent=last_is_sent, email_error='')
+
+    with patch('billing.services.email_service.EmailMessage.send',
+               side_effect=RuntimeError('provider down')):
+        response = _post(world, route, last)
+
+    assert response.status_code == status, response.data
+    assert [(i.status, i.email_sent, i.email_error) for i in _fresh(owing, zero, last)] == [
+        ('adjusted', False, EMAIL_DOWN), ('adjusted', False, EMAIL_DOWN),
+        ('sent', False, EMAIL_DOWN)]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -814,8 +881,9 @@ def test_family_send_stops_starting_children_after_the_time_budget(
     assert response.data == _result(sent=[first], failed=[(second, OUT_OF_TIME)])
     assert mail.outbox == []
     assert helcim.calls_for(second) == []
+    # Never started: still a plain draft, not an unresolved send.
     second.refresh_from_db()
-    assert (second.status, second.send_attempt_id) == ('draft', None)
+    assert (second.status, second.send_outcome, second.send_attempt_id) == ('draft', 'none', None)
     # Pressed again, the send has only the second child left.
     helcim.on_call = None
     assert _send_family(world, first).data == _result(sent=[second], email_sent=True)
@@ -847,6 +915,14 @@ def test_all_zero_sends_nothing(world, helcim):
     world.weekly()   # a sync would add lessons: the refusal comes before it
 
     _assert_refused(world, helcim, first, 400, NOTHING_TO_SEND)
+
+
+def test_all_paid_family_send_is_400_nothing_to_send(world, helcim):
+    first, second = _drafts(world, world.student, _sibling(world))
+    _sent_family(world, first)
+    PreBillingInvoice.objects.filter(pk__in=[first.pk, second.pk]).update(status='paid')
+
+    _assert_refused(world, helcim, second, 400, NOTHING_TO_SEND)
 
 
 def test_already_sent_family_send_is_400(world, helcim):

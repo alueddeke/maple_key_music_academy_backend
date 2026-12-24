@@ -120,7 +120,7 @@ def management_pre_billing_family_resend_email(request, invoice_id):
 
     200 → {"email_sent": true, "email_error": ""}
     502 → {"error"}: the provider did not take the email; the same text is
-    stored on the invoices the email listed with a link.
+    stored on the sent and adjusted invoices the email listed.
     400 → no invoice of the family is sent yet, a child with an amount owing
     is not sent yet (the child is named), or no primary contact.
     409 → this family is being sent right now. Every 4xx means nothing was
