@@ -51,6 +51,8 @@ SEND_RUN_LIVE_ERROR = 'A send run is in progress for this month. Wait for it to 
 OUT_OF_TIME_ERROR = 'Not sent yet: the send ran out of time. Press Send to family again.'
 # The single send's sentence for an invoice it cannot take.
 NOT_SENDABLE_ERROR = 'Only draft invoices (or an unresolved send) can be sent'
+NOTHING_SENT_YET_ERROR = 'No invoice of this family has been sent yet. Use Send to family.'
+CHILD_NOT_SENT_ERROR = "{name}'s invoice is not sent yet. Use Send to family."
 
 # No child is started later than this into a family send. A Helcim call times
 # out at 10 seconds and a child can need three (customer, lookup, create); the
@@ -393,4 +395,32 @@ def send_family(school, invoice_id):
         _refuse_nothing_to_do(family, email, created=sent)
         ok, error = _send_email(family, children)
         return {'sent': sent, 'failed': [], 'email_sent': ok, 'email_error': error}
+
+
+def resend_family_email(school, invoice_id):
+    """
+    Resend email: the family's one email again, with the payment links and
+    the note as they are now. No Helcim call. Returns (ok, error) and writes
+    the result on each invoice whose link the email carried.
+
+    Refused unless a child's invoice is sent, and refused, naming the child,
+    while a child with an amount owing is not sent yet: an email never lists a
+    child who owes money without a payment link.
+
+    Raises PreBillingInvoice.DoesNotExist (not this school's invoice) and
+    FamilyRefused: in both cases nothing was attempted and nothing changed.
+    """
+    family = family_of(school, invoice_id)
+    if family.contact is None:
+        raise FamilyRefused(NO_CONTACT_ERROR)
+    with family_guard(family):
+        family = family_of(school, invoice_id)
+        children = _children(family)
+        email = family_email_now(family, preview=True, children=children)
+        if not any(child.payment_url for child in email.to_pay):
+            raise FamilyRefused(NOTHING_SENT_YET_ERROR)
+        for child in email.to_pay:
+            if not child.payment_url:
+                raise FamilyRefused(CHILD_NOT_SENT_ERROR.format(name=child.name))
+        return _send_email(family, children)
 

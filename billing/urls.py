@@ -4,6 +4,7 @@ from .views.pre_billing import management_pre_billing_family, management_pre_bil
 from .views.pre_billing_family import (
     management_pre_billing_family_email_preview,
     management_pre_billing_family_note,
+    management_pre_billing_family_resend_email,
     management_pre_billing_family_send,
 )
 
@@ -124,6 +125,7 @@ urlpatterns = [
     path('management/pre-billing/<int:invoice_id>/family/note/', management_pre_billing_family_note, name='management_pre_billing_family_note'),
     path('management/pre-billing/<int:invoice_id>/family/email-preview/', management_pre_billing_family_email_preview, name='management_pre_billing_family_email_preview'),
     path('management/pre-billing/<int:invoice_id>/family/send/', management_pre_billing_family_send, name='management_pre_billing_family_send'),
+    path('management/pre-billing/<int:invoice_id>/family/resend-email/', management_pre_billing_family_resend_email, name='management_pre_billing_family_resend_email'),
     path('management/pre-billing/<int:invoice_id>/send/', views.management_pre_billing_send, name='management_pre_billing_send'),
     path('management/pre-billing/<int:invoice_id>/remove-lesson/', views.management_pre_billing_remove_lesson, name='management_pre_billing_remove_lesson'),
     path('management/pre-billing/<int:invoice_id>/resend-email/', views.management_pre_billing_resend_email, name='management_pre_billing_resend_email'),

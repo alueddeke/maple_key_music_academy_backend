@@ -9,6 +9,7 @@ Endpoints:
   PUT  /api/billing/management/pre-billing/<invoice_id>/family/note/ → management_pre_billing_family_note
   GET  /api/billing/management/pre-billing/<invoice_id>/family/email-preview/ → management_pre_billing_family_email_preview
   POST /api/billing/management/pre-billing/<invoice_id>/family/send/ → management_pre_billing_family_send
+  POST /api/billing/management/pre-billing/<invoice_id>/family/resend-email/ → management_pre_billing_family_resend_email
 
 No transaction wraps these requests: every Helcim call and every email call
 is made outside any transaction (STATE.md hard rule, T-19-03-06).
@@ -105,4 +106,33 @@ def management_pre_billing_family_send(request, invoice_id):
     except family_sending.FamilyRefused as refused:
         return Response({'error': str(refused)}, status=refused.status)
     return Response(result)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@management_required
+def management_pre_billing_family_resend_email(request, invoice_id):
+    """
+    POST /api/billing/management/pre-billing/<invoice_id>/family/resend-email/
+
+    Send the family's one email again, with the payment links and the note as
+    they are now. No Helcim call. The body is ignored.
+
+    200 → {"email_sent": true, "email_error": ""}
+    502 → {"error"}: the provider did not take the email; the same text is
+    stored on the invoices the email listed with a link.
+    400 → no invoice of the family is sent yet, a child with an amount owing
+    is not sent yet (the child is named), or no primary contact.
+    409 → this family is being sent right now. Every 4xx means nothing was
+    attempted and nothing changed.
+    """
+    try:
+        ok, error = family_sending.resend_family_email(request.user.school, invoice_id)
+    except PreBillingInvoice.DoesNotExist:
+        return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+    except family_sending.FamilyRefused as refused:
+        return Response({'error': str(refused)}, status=refused.status)
+    if not ok:
+        return Response({'error': error}, status=status.HTTP_502_BAD_GATEWAY)
+    return Response({'email_sent': True, 'email_error': ''})
 
