@@ -27,11 +27,13 @@ Stages:
   drafts  — Student Billing On for Ava and Ben. Alex's Monthly Invoice for the
             billing month exists with every lesson, and Ava and Ben each have a
             draft read from it ($75.00 a lesson). Nothing is sent. (MAP-400)
+            The closing message says when the Helcim token or the email key
+            is not set, because Send to family needs both. (MAP-402)
 
-  sent    — stage drafts, the first Sunday skipped for Ava and Ben, then both
-            invoices sent through the normal send: a real invoice on the Helcim
-            TEST account and an email to the contact. Stops when no Helcim
-            token is configured. (MAP-391)
+  sent    — stage drafts, the first Sunday skipped for Ava and Ben, then the
+            family sent through Send to family: a real invoice for each child
+            on the Helcim TEST account and one email to the contact. Stops
+            when no Helcim token is configured. (MAP-391, MAP-402)
 
 --pay (stage sent): marks the sent invoices paid through the same webhook
 processing a Helcim payment goes through. No Helcim call, no tunnel.
@@ -40,6 +42,14 @@ processing a Helcim payment goes through. No Helcim call, no tunnel.
 for the month before, covering its first two Sundays; the other Sundays are
 skipped. The money is in the wallet and no lesson has been charged yet. Ava's
 draft must still ask for the full month.
+
+--with-credit-covering=ava|ben|both (stage drafts): the child's wallet already
+holds the whole amount of the draft, as if the family had paid it, so the
+draft lists its lessons and asks for $0.00. One child: the family email lists
+that child with "No payment needed this month." Both: nothing to send.
+(MAP-402)
+
+Running it again also clears the office's note to the test family.
 """
 
 import datetime
@@ -54,6 +64,7 @@ from billing.models import (
     BatchLessonItem,
     BillableContact,
     CreditTransaction,
+    FamilyInvoiceNote,
     HelcimWebhookEvent,
     Invoice,
     InvoiceSendItem,
@@ -70,8 +81,8 @@ from billing.models import (
 )
 from django.conf import settings
 
-from billing.services import ledger, lesson_rows
-from billing.services.invoice_sending import send_single_invoice
+from billing.services import family_sending, ledger, lesson_rows
+from billing.services.family_email import family_key
 from billing.services.webhook_processing import process_webhook_event
 from billing.services.rates import resolve_rates
 
@@ -86,6 +97,7 @@ DEFAULT_CONTACT_EMAIL = f'family.tester{TEST_DOMAIN}'
 
 STAGES = ('switch', 'drafts', 'sent')
 SWITCHED_ON = ('Ava', 'Ben')
+CREDIT_COVERING = {'ava': ('Ava',), 'ben': ('Ben',), 'both': ('Ava', 'Ben')}
 PREPAID_LESSONS = 2
 
 SUNDAY = 6
@@ -197,7 +209,24 @@ def _reset_family_records(students, teachers):
 
     Lesson.objects.filter(student_id__in=student_ids).delete()
     RecurringLessonsSchedule.objects.filter(student_id__in=student_ids).delete()
+    family_notes_of(students).delete()
     BillableContact.objects.filter(student_id__in=student_ids).delete()
+
+
+def family_notes_of(students):
+    """
+    The office's notes to the students' families. A note has no student: it is
+    found by the family's email, which is the contact's (it can be the owner's
+    own address, see --contact-email) or, without a contact, the student's
+    own. Read it before the contacts are deleted.
+    """
+    emails = [student.email for student in students] + list(
+        BillableContact.objects.filter(student__in=students).values_list('email', flat=True)
+    )
+    return FamilyInvoiceNote.objects.filter(
+        school_id__in={student.school_id for student in students},
+        contact_email__in={family_key(email) for email in emails},
+    )
 
 
 class Command(BaseCommand):
@@ -212,6 +241,9 @@ class Command(BaseCommand):
         parser.add_argument('--with-unspent-prepayment', action='store_true',
                             help='Stage drafts only: Ava also has a paid $150.00 invoice for the '
                                  'month before, whose lessons are not charged yet')
+        parser.add_argument('--with-credit-covering', choices=sorted(CREDIT_COVERING),
+                            help='Stage drafts only: wallet credit that covers the whole '
+                                 "draft of Ava, Ben or both, so it asks for $0.00")
         parser.add_argument('--pay', action='store_true',
                             help='Stage sent only: mark the sent invoices paid, with the '
                                  'ledger writes a Helcim payment makes')
@@ -230,6 +262,9 @@ class Command(BaseCommand):
         stage, prepayment = options['stage'], options['with_unspent_prepayment']
         if prepayment and stage != 'drafts':
             raise CommandError('--with-unspent-prepayment needs --stage=drafts.')
+        covered = CREDIT_COVERING.get(options['with_credit_covering'], ())
+        if covered and stage != 'drafts':
+            raise CommandError('--with-credit-covering needs --stage=drafts.')
         pay = options['pay']
         if pay and stage != 'sent':
             raise CommandError('--pay needs --stage=sent.')
@@ -248,6 +283,7 @@ class Command(BaseCommand):
             alex, students = self._seed(school, month, year, contact_email)
             if stage in ('drafts', 'sent'):
                 self._seed_drafts(school, alex, students, month, year, prepayment)
+                self._cover_with_credit(school, students, month, year, covered)
             if stage == 'sent':
                 self._skip_first_sunday(school, students, month, year)
         # Helcim and the email are outside the seed's transaction.
@@ -256,7 +292,7 @@ class Command(BaseCommand):
         if pay:
             self._pay_sent(school, month, year)
 
-        self._print_summary(stage, month, year, contact_email, prepayment)
+        self._print_summary(school, stage, month, year, contact_email, prepayment)
 
     def _seed(self, school, month, year, contact_email):
         teachers = [
@@ -354,9 +390,49 @@ class Command(BaseCommand):
             lesson_rows.skip_lesson(invoice, first.id, first.scheduled_date)
             lesson_rows.refresh_draft(invoice.student, school, period_start)
 
+    def _cover_with_credit(self, school, students, month, year, first_names):
+        """
+        Put the whole amount of the child's draft in the wallet, through the
+        ledger: the entry a payment leaves, recorded against the draft as if
+        the family had already paid it. The draft then lists its lessons and
+        asks for $0.00.
+        """
+        period_start = datetime.date(year, month, 1)
+        for student in students:
+            if student.first_name not in first_names:
+                continue
+            draft = PreBillingInvoice.objects.get(student=student, period_start=period_start)
+            account, _ = StudentCreditAccount.objects.get_or_create(
+                student=student, school=school,
+            )
+            ledger.post(
+                account, type='pre_billing_payment', amount=draft.amount, source_invoice=draft,
+            )
+            lesson_rows.refresh_draft(student, school, period_start)
+
     def _send_drafts(self, school, month, year):
+        """Through Send to family: a Helcim invoice for each child, one email per family."""
+        handled = set()
         for invoice in self._family_invoices(month, year, 'draft'):
-            send_single_invoice(invoice, school)
+            if invoice.pk in handled:
+                continue
+            family = family_sending.family_of(school, invoice.pk)
+            handled.update(member.pk for member in family.invoices)
+            try:
+                result = family_sending.send_family(school, invoice.pk)
+            except family_sending.FamilyRefused as refused:
+                raise CommandError(f'Send to family was refused: {refused}')
+            if result['failed']:
+                reasons = '; '.join(failure['error'] for failure in result['failed'])
+                raise CommandError(
+                    f'Send to family did not finish: {reasons} '
+                    'Run the command again: it resets the family.'
+                )
+            if not result['email_sent']:
+                self.stdout.write(self.style.WARNING(
+                    f"The invoices were created but the email was not sent: "
+                    f"{result['email_error']}"
+                ))
 
     def _pay_sent(self, school, month, year):
         """The event a Helcim card payment leaves, already enriched, through the same processing."""
@@ -397,7 +473,7 @@ class Command(BaseCommand):
             account, type='pre_billing_payment', amount=invoice.amount, source_invoice=invoice,
         )
 
-    def _print_summary(self, stage, month, year, contact_email, prepayment):
+    def _print_summary(self, school, stage, month, year, contact_email, prepayment):
         out = self.stdout.write
         out('')
         out(self.style.SUCCESS(f'Test family ready — stage: {stage}'))
@@ -413,6 +489,16 @@ class Command(BaseCommand):
             ).select_related('student').order_by('student__first_name')
             for draft in drafts:
                 out(f'  Draft: {draft.student.get_full_name()} ${draft.amount}')
+            # Send to family needs both. Only the names are printed, never a value.
+            if not (school.helcim_api_token or settings.HELCIM_API_TOKEN):
+                out(self.style.WARNING(
+                    '  Helcim token not set (HELCIM_API_TOKEN): Send to family cannot '
+                    'create invoices.'
+                ))
+            if not settings.RESEND_API_KEY:
+                out(self.style.WARNING(
+                    '  Email key not set (RESEND_API_KEY): the family email will not be sent.'
+                ))
         if stage == 'sent':
             sent = PreBillingInvoice.objects.filter(
                 student__email__endswith=TEST_DOMAIN,
