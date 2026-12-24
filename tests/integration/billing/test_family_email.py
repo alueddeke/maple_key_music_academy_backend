@@ -10,6 +10,7 @@ month being invoiced, `THIS` an earlier one. Prices come from the school's
 settings. Helcim is an in-memory fake; the emails are read from Django's test
 outbox, so each test sees the message handed to the provider.
 """
+import logging
 import threading
 from datetime import timedelta
 from decimal import Decimal
@@ -463,6 +464,29 @@ def test_preview_400_when_nothing_to_send(world, arrange):
     response = _preview(world, invoice)
 
     assert (response.status_code, response.data) == (400, NOTHING_TO_SEND)
+
+
+def test_issuing_is_logged_when_an_invoice_is_sent_and_not_when_it_is_read(world, helcim, caplog):
+    """The page and the preview work out what a send would issue, and issue
+    nothing: the log says "issuing" once per invoice, at its send."""
+    first, second = _drafts(world, world.student, _sibling(world))
+
+    def issuing():
+        return [record.getMessage() for record in caplog.records
+                if 'issuing' in record.getMessage()]
+
+    with caplog.at_level(logging.INFO, logger='billing.services.invoice_sending'):
+        _family(world, first)
+        assert _preview(world, first).status_code == 200
+        assert issuing() == []
+
+        _sent_family(world, first)
+
+        assert [line.split(' from ')[0] for line in issuing()] == [
+            f'Invoice {invoice.pk}: issuing {world.rate}' for invoice in (first, second)]
+        _family(world, first)
+        assert _post(world, RESEND, first).status_code == 200
+        assert len(issuing()) == 2
 
 
 def test_preview_without_a_primary_contact_is_400(world):

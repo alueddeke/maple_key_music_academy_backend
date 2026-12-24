@@ -15,7 +15,7 @@ unchanged:
 """
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from django.db import transaction
@@ -183,6 +183,9 @@ class IssuedInvoice:
     amount: Decimal
     balance_owing: Decimal      # part of `amount` owed from earlier lessons
     excluded_lessons: list      # skipped lessons, for the invoice page
+    # The AmountDue `amount` was worked out from, for the send's log line.
+    # None when the figures were read from a snapshot or a projection.
+    parts: object = field(default=None, compare=False, repr=False)
 
     @property
     def credit_applied(self):
@@ -242,7 +245,6 @@ def _to_issue(invoice):
         due = lesson_rows.amount_due(
             invoice.student, invoice.school, invoice.period_start, rows,
         )
-        logger.info('Invoice %s: issuing %s from %s', invoice.pk, due.amount, due)
         return IssuedInvoice(
             items=[lesson_rows.row_line(row) for row in rows],
             amount=due.amount,
@@ -250,6 +252,7 @@ def _to_issue(invoice):
             excluded_lessons=[
                 lesson_rows.excluded_lesson(row) for row in lesson_rows.excluded_rows(*month)
             ],
+            parts=due,
         )
 
     # A draft made from Lesson records, a student off Student Billing, or a send
@@ -446,6 +449,10 @@ def send_single_invoice(invoice, school, send_email=True):
         PreBillingInvoice.objects.select_for_update().get(pk=invoice.pk)
         issued = _to_issue(invoice)
         previous_number, number = _claim(invoice, issued)
+    if issued.parts is not None:
+        # Only here, where the claim is taken: issued_now runs the same sums
+        # for a preview and for the family page, and issues nothing.
+        logger.info('Invoice %s: issuing %s from %s', invoice.pk, issued.amount, issued.parts)
 
     try:
         # Lazy customer creation — OUTSIDE transaction (Helcim HTTP call must not be wrapped)
